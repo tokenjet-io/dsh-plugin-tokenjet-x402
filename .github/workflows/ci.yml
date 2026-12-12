@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      # The published package holds only the plugin itself.
+      - name: Check package contents
+        run: |
+          npm pack --dry-run --json > pack.json
+          node -e '
+            const files = require("./pack.json")[0].files.map((f) => f.path).sort();
+            const want = ["LICENSE", "README.md", "cordis.patch.yml", "dashboard.html", "index.js", "package.json", "proxy.js"];
+            if (JSON.stringify(files) !== JSON.stringify(want)) { console.error("unexpected package contents:", files); process.exit(1); }
+          '

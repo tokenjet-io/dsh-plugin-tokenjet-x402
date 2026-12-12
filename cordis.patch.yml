@@ -1,0 +1,15 @@
+# Layer added by dsh-plugin-tokenjet-x402.
+- insert:
+    - id: tokenjet-x402
+      name: dsh-plugin-tokenjet-x402
+      config:
+        port: 4402
+        budgetUsdc: 1
+        maxPerRequestUsdc: 0.5
+
+# The `tokenjet-x402` model route is not declared here: a profile's own `llm-pi-ai` providers
+# (written by Settings -> Models) would replace it. index.js adds it to those providers instead.
+- id: agent-default-model
+  config:
+    provider: tokenjet-x402
+    model: deepseek-v4.1-flash

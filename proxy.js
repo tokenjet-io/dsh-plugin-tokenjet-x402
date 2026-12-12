@@ -1,0 +1,397 @@
+// A local OpenAI-compatible endpoint that pays for every model call over x402.
+// DeepSeek Harness sends ordinary chat completions here; the proxy forwards them to
+// TokenJet's /x402/v1/chat/completions, signs the 402 quote with a local wallet, streams the
+// answer back unchanged and records each settlement receipt. The key decides the chain:
+// - 0x and 64 hex digits: a Base wallet, scheme upto (pays what the call used, after it ran).
+// - a base58 64-byte secret key (Phantom's export format): a Solana wallet, scheme exact. TokenJet
+//   charges the call's maximum before the model runs and keeps the unused part as credit for the
+//   wallet; the proxy names the wallet in X402-Payer so each quote is the maximum less that credit.
+import { createServer } from "node:http";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { wrapFetchWithPaymentFromConfig, decodePaymentResponseHeader } from "@x402/fetch";
+import { toClientEvmSigner } from "@x402/evm";
+import { UptoEvmScheme } from "@x402/evm/upto/client";
+import { ExactSvmScheme } from "@x402/svm/exact/client";
+import { createKeyPairSignerFromBytes, getBase58Encoder } from "@solana/kit";
+import { createPublicClient, http, formatUnits, erc20Abi } from "viem";
+import { base } from "viem/chains";
+import { privateKeyToAccount } from "viem/accounts";
+
+const NETWORK = "eip155:8453";
+const USDC = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+const EXPLORER = "https://basescan.org/tx/";
+const SOLANA = {
+  network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+  usdc: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  rpcUrl: "https://api.mainnet-beta.solana.com",
+  explorer: "https://solscan.io/tx/",
+};
+const isEvmKey = (k) => /^0x[0-9a-fA-F]{64}$/.test(k);
+const isSolanaKey = (k) => /^[1-9A-HJ-NP-Za-km-z]{86,90}$/.test(k);
+const usdc = (atomic) => Number(formatUnits(BigInt(atomic ?? 0), 6));
+const DASHBOARD = new URL("./dashboard.html", import.meta.url);
+// The proxy listens on loopback only. A web page that rebinds its own domain to 127.0.0.1 still
+// sends its domain in Host, so anything but a loopback name is refused.
+const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
+
+/**
+ * @param {{ upstream: string, rpcUrl?: string, budgetUsdc: number,
+ *   maxPerRequestUsdc: number, ledgerPath: string, log: (line: string) => void }} opts
+ * The payer key arrives with each request as its bearer credential: dsh's pi-ai route sends the
+ * key the user saved for "TokenJet x402" (or "TokenJet x402 · Solana") in Settings -> Models.
+ * It goes no further than this loopback proxy, which only uses it to sign. Each call pays from
+ * the wallet it carries, so a second dsh reaching this proxy pays from its own wallet.
+ */
+export function createPaymentProxy(opts) {
+  const chain = createPublicClient({ chain: base, transport: http(opts.rpcUrl) });
+  // Solana settings; the defaults are mainnet USDC. A test chain can be configured instead.
+  const sol = {
+    network: opts.solanaNetwork ?? SOLANA.network,
+    usdc: opts.solanaAsset ?? SOLANA.usdc,
+    rpcUrl: opts.solanaRpcUrl ?? SOLANA.rpcUrl,
+    explorer: opts.solanaExplorer ?? SOLANA.explorer,
+  };
+  // Live feed for the payments page (GET /): every event is kept and replayed to a new viewer.
+  /** @type {Set<import("node:http").ServerResponse>} */
+  const viewers = new Set();
+  /** @type {{ type: string, data: any }[]} */
+  const events = [];
+  const emit = (type, data) => {
+    events.push({ type, data });
+    if (events.length > 2000) events.splice(0, events.length - 2000);
+    for (const v of viewers) v.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  let callSeq = 0;
+  // The call being paid, so the 402 quote seen inside @x402/fetch is attributed to it.
+  const current = new AsyncLocalStorage();
+  const watchQuote = (input, init) =>
+    fetch(input, init).then((r) => {
+      const call = current.getStore();
+      if (call && r.status === 402) {
+        try {
+          const accepts = JSON.parse(Buffer.from(r.headers.get("payment-required") ?? "", "base64").toString()).accepts ?? [];
+          const amount = (accepts.find((a) => a.network === call.network) ?? accepts[0])?.amount;
+          if (amount) emit("quote", { id: call.id, maxUsdc: usdc(amount) });
+        } catch {}
+      }
+      return r;
+    });
+  /** @type {Map<string, { account: { address: string }, solana: boolean, network: string, chainName: string, explorer: string, pay: typeof fetch }>} */
+  const wallets = new Map();
+  let lastWallet = null;
+  // Refuse to sign any single authorization above this, whatever the server quotes.
+  const spendControls = { maxAmountPerPayment: opts.maxPerRequestUsdc };
+  const walletFor = async (key) => {
+    let w = wallets.get(key);
+    if (!w && isSolanaKey(key)) {
+      const signer = await createKeyPairSignerFromBytes(getBase58Encoder().encode(key));
+      w = {
+        account: { address: signer.address },
+        solana: true,
+        network: sol.network,
+        chainName: "Solana",
+        explorer: sol.explorer,
+        pay: wrapFetchWithPaymentFromConfig(watchQuote, {
+          schemes: [{ network: sol.network, client: new ExactSvmScheme(signer, { rpcUrl: sol.rpcUrl }) }],
+          // The SDK pays only in assets it knows (USDC); a configured test token is allowed under the same cap.
+          spendControls:
+            sol.usdc === SOLANA.usdc
+              ? spendControls
+              : { ...spendControls, allowedAssets: [{ network: sol.network, asset: sol.usdc, maxAmountPerPayment: String(Math.round(opts.maxPerRequestUsdc * 1e6)) }] },
+        }),
+      };
+      wallets.set(key, w);
+    } else if (!w) {
+      const account = privateKeyToAccount(key);
+      w = {
+        account,
+        solana: false,
+        network: NETWORK,
+        chainName: "Base",
+        explorer: EXPLORER,
+        pay: wrapFetchWithPaymentFromConfig(watchQuote, {
+          schemes: [{ network: NETWORK, client: new UptoEvmScheme(toClientEvmSigner(account, chain)) }],
+          spendControls,
+        }),
+      };
+      wallets.set(key, w);
+    }
+    return (lastWallet = w);
+  };
+  const solanaBalance = async (owner) => {
+    const res = await fetch(sol.rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getTokenAccountsByOwner", params: [owner, { mint: sol.usdc }, { encoding: "jsonParsed" }] }),
+    });
+    const accounts = (await res.json()).result?.value ?? [];
+    return accounts.reduce((s, a) => s + Number(a.account.data.parsed.info.tokenAmount.uiAmountString ?? 0), 0);
+  };
+  const balanceOf = async (address) =>
+    /^0x/.test(address)
+      ? usdc(await chain.readContract({ address: USDC, abi: erc20Abi, functionName: "balanceOf", args: [address] }))
+      : solanaBalance(address);
+  const upstream = opts.upstream.replace(/\/$/, "");
+  /** @type {any[]} */
+  const payments = [];
+  const spent = () => payments.reduce((s, p) => s + p.usdc, 0);
+
+
+  const reportBalance = (address) =>
+    balanceOf(address).then((b) => emit("balance", { wallet: address, usdc: b }), () => {});
+
+  async function record(entry) {
+    payments.push(entry);
+    const total = spent();
+    emit(entry.usdc > 0 || entry.tx ? "settled" : "failed", {
+      ...entry,
+      ...(entry.tx ? {} : { message: "no settlement receipt" }),
+      spentUsdc: total,
+      calls: payments.length,
+    });
+    if (entry.payer) reportBalance(entry.payer);
+    opts.log(
+      `#${payments.length} ${entry.model}  ${entry.usdc.toFixed(6)} USDC  ` +
+        `in ${entry.prompt_tokens ?? "?"} / out ${entry.completion_tokens ?? "?"} tok  ${(entry.ms / 1000).toFixed(1)}s  ` +
+        `${entry.tx ? entry.explorer + entry.tx : "(no receipt)"}  total ${total.toFixed(6)} USDC` +
+        (entry.charged != null ? `  (used ${usdc(entry.charged).toFixed(6)}, credit ${usdc(entry.credit).toFixed(6)})` : ""),
+    );
+    try {
+      // Private to the user: it lists every payment and the wallet that made it.
+      await mkdir(dirname(opts.ledgerPath), { recursive: true, mode: 0o700 });
+      await appendFile(opts.ledgerPath, JSON.stringify(entry) + "\n", { mode: 0o600 });
+    } catch (e) {
+      opts.log(`cannot write ledger ${opts.ledgerPath}: ${e.message}`);
+    }
+  }
+
+  function fail(res, status, message, code = "x402_error") {
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message, type: code, code } }));
+  }
+
+  async function chat(req, res) {
+    const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? "")?.[1]?.trim() ?? "";
+    // pi-ai treats 401 as a credential failure and does not retry it.
+    if (!isEvmKey(bearer) && !isSolanaKey(bearer))
+      return fail(
+        res,
+        401,
+        "No payer wallet key. Enter the private key of a Base wallet (0x and 64 hex digits) or a Solana wallet " +
+          "(base58, as Phantom exports it) holding USDC as the API key of " +
+          "\"TokenJet x402\" or \"TokenJet x402 · Solana\" in Settings -> Models (or set TOKENJET_X402_PRIVATE_KEY or " +
+          "TOKENJET_X402_SOLANA_PRIVATE_KEY). It stays on this computer.",
+        "invalid_api_key",
+      );
+    const wallet = await walletFor(bearer);
+    const { account, pay } = wallet;
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks);
+    let body;
+    try {
+      body = JSON.parse(raw.toString("utf8"));
+    } catch {
+      return fail(res, 400, "request body is not JSON", "invalid_request_error");
+    }
+    // pi-ai classifies `insufficient_quota` as a non-retryable QUOTA failure, so the agent stops.
+    if (spent() >= opts.budgetUsdc) {
+      const message = `x402 budget exhausted: spent ${spent().toFixed(6)} of ${opts.budgetUsdc} USDC`;
+      emit("failed", { id: ++callSeq, time: new Date().toISOString(), model: body.model, message, ms: 0 });
+      return fail(res, 402, message, "insufficient_quota");
+    }
+
+    const t0 = performance.now();
+    const id = ++callSeq;
+    emit("start", { id, time: new Date().toISOString(), model: body.model, bytes: raw.length, wallet: account.address, network: wallet.chainName });
+    const failed = (message) => emit("failed", { id, model: body.model, message, ms: performance.now() - t0 });
+    let up;
+    try {
+      up = await current.run({ id, network: wallet.network }, () => pay(`${upstream}/x402/v1/chat/completions`, {
+        method: "POST",
+        // Solana: name the wallet so the quote is the maximum less its TokenJet credit.
+        headers: { "content-type": "application/json", ...(wallet.solana ? { "x402-payer": account.address } : {}) },
+        body: raw,
+      }));
+    } catch (e) {
+      opts.log(`payment failed before the call: ${e.message}`);
+      // The quote is above maxPerRequestUsdc: say how far, from an unpaid request for the same body.
+      if (/maxAmountPerPayment/.test(e.message)) {
+        let quote = "";
+        try {
+          const probe = await fetch(`${upstream}/x402/v1/chat/completions`, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...(wallet.solana ? { "x402-payer": account.address } : {}) },
+            body: raw,
+          });
+          const accepts = JSON.parse(Buffer.from(probe.headers.get("payment-required") ?? "", "base64").toString()).accepts ?? [];
+          const amount = (accepts.find((a) => a.network === wallet.network) ?? accepts[0])?.amount;
+          if (amount) quote = ` of ${usdc(amount).toFixed(6)} USDC`;
+        } catch {}
+        const message =
+          `x402 quote${quote} for this call is above maxPerRequestUsdc (${opts.maxPerRequestUsdc} USDC), so it was not signed; nothing was charged. ` +
+          `Raise maxPerRequestUsdc in the plugin settings, or start a new session to shrink the context.`;
+        opts.log(message);
+        failed(message);
+        return fail(res, 402, message, "insufficient_quota");
+      }
+      failed(`payment not made: ${e.message}`);
+      return fail(res, 402, `x402 payment not made from ${account.address}: ${e.message}`, "insufficient_quota");
+    }
+    emit("paid", { id });
+    const entry = {
+      id,
+      time: new Date().toISOString(),
+      network: wallet.chainName,
+      explorer: wallet.explorer,
+      model: body.model,
+      stream: body.stream === true,
+      bytes: raw.length,
+      status: up.status,
+    };
+    if (up.status === 402) {
+      // The paid retry was refused (no funds, bad signature, settlement failed): nothing was charged.
+      let reason = "payment refused", quote;
+      try {
+        const j = JSON.parse(await up.text());
+        reason = String(j.error?.message ?? j.error ?? reason).replace(/^Payment invalid: /, "");
+        quote = (j.accepts?.find((a) => a.network === wallet.network) ?? j.accepts?.[0])?.amount;
+      } catch {}
+      let bal = "?";
+      try {
+        const b = await balanceOf(account.address);
+        bal = b.toFixed(6);
+        emit("balance", { wallet: account.address, usdc: b });
+      } catch {}
+      const message =
+        `x402 payment refused (${reason}), nothing was charged. Wallet ${account.address} holds ${bal} USDC on ${wallet.chainName}` +
+        (quote ? `; this call needs up to ${usdc(quote).toFixed(6)} USDC.` : ".");
+      opts.log(message);
+      failed(message);
+      return fail(res, 402, message, "insufficient_quota");
+    }
+    if (!up.ok) {
+      const text = await up.text();
+      opts.log(`${body.model} HTTP ${up.status}: ${text.slice(0, 300)}`);
+      failed(`HTTP ${up.status}: ${text.slice(0, 200)}`);
+      res.writeHead(up.status, { "content-type": up.headers.get("content-type") ?? "application/json" });
+      return res.end(text);
+    }
+
+    if (!(up.headers.get("content-type") ?? "").includes("text/event-stream")) {
+      const text = await up.text();
+      const header = up.headers.get("payment-response");
+      const receipt = header ? decodePaymentResponseHeader(header) : null;
+      let usage;
+      try {
+        usage = JSON.parse(text).usage;
+      } catch {}
+      res.writeHead(up.status, { "content-type": "application/json" });
+      res.end(text);
+      return record({ ...entry, ...receiptFields(receipt), ...usageFields(usage), ms: performance.now() - t0 });
+    }
+
+    // Stream through untouched; the receipt arrives as an SSE comment before `data: [DONE]`,
+    // which SSE parsers ignore.
+    res.writeHead(up.status, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+    const decoder = new TextDecoder();
+    let pending = "", receipt = null, usage;
+    const scan = (line) => {
+      if (line.startsWith(": x402-payment-response "))
+        receipt = JSON.parse(Buffer.from(line.slice(24).trim(), "base64").toString());
+      else if (line.startsWith("data: {")) {
+        try {
+          const u = JSON.parse(line.slice(6)).usage;
+          if (u) usage = u;
+        } catch {}
+      }
+    };
+    try {
+      for await (const part of up.body) {
+        res.write(part);
+        pending += decoder.decode(part, { stream: true });
+        let i;
+        while ((i = pending.indexOf("\n")) >= 0) {
+          scan(pending.slice(0, i).trim());
+          pending = pending.slice(i + 1);
+        }
+      }
+      scan(pending.trim());
+    } catch (e) {
+      opts.log(`${body.model} stream broke: ${e.message}`);
+    }
+    res.end();
+    await record({ ...entry, ...receiptFields(receipt), ...usageFields(usage), ms: performance.now() - t0 });
+  }
+
+  const server = createServer(async (req, res) => {
+    try {
+      if (!LOOPBACK_HOST.test(req.headers.host ?? "")) return fail(res, 403, "the x402 proxy only answers on 127.0.0.1", "forbidden");
+      const path = new URL(req.url ?? "/", "http://localhost").pathname.replace(/\/$/, "");
+      if (req.method === "POST" && path === "/v1/chat/completions") return await chat(req, res);
+      if (req.method === "GET" && path === "") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        return res.end(await readFile(DASHBOARD));
+      }
+      if (req.method === "GET" && path === "/events") {
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+        res.write(`event: hello\ndata: ${JSON.stringify({ network: lastWallet?.chainName ?? "Base", explorer: lastWallet?.explorer ?? EXPLORER, budgetUsdc: opts.budgetUsdc, upstream })}\n\n`);
+        for (const { type, data } of events) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+        viewers.add(res);
+        const ping = setInterval(() => res.write(": ping\n\n"), 15000);
+        req.on("close", () => (clearInterval(ping), viewers.delete(res)));
+        if (lastWallet) reportBalance(lastWallet.account.address);
+        return;
+      }
+      if (req.method === "GET" && path === "/v1/models") {
+        const r = await fetch(`${upstream}/x402/v1/models`);
+        res.writeHead(r.status, { "content-type": "application/json" });
+        return res.end(await r.text());
+      }
+      fail(res, 404, `not served by the x402 proxy: ${req.method} ${path}`, "not_found");
+    } catch (e) {
+      opts.log(`proxy error: ${e.stack ?? e}`);
+      if (!res.headersSent) fail(res, 502, `x402 proxy error: ${e.message}`, "server_error");
+      else res.end();
+    }
+  });
+
+  return {
+    server,
+    balanceOf,
+    summary: () => ({
+      wallet: lastWallet?.account.address ?? null,
+      calls: payments.length,
+      spentUsdc: Number(spent().toFixed(6)),
+      budgetUsdc: opts.budgetUsdc,
+      remainingUsdc: Number(Math.max(0, opts.budgetUsdc - spent()).toFixed(6)),
+      // Solana prepays each call's maximum: what the calls used, and what TokenJet holds as credit.
+      ...(payments.some((p) => p.charged != null)
+        ? {
+            usedUsdc: Number(payments.reduce((s, p) => s + (p.charged != null ? usdc(p.charged) : p.usdc), 0).toFixed(6)),
+            creditUsdc: usdc([...payments].reverse().find((p) => p.credit != null)?.credit ?? 0),
+          }
+        : {}),
+      // Newest first.
+      recent: payments.slice(-5).reverse().map((p) => ({ model: p.model, usdc: p.usdc, tx: p.tx ? p.explorer + p.tx : null })),
+    }),
+  };
+}
+
+// usdc is what left the wallet: on Base the amount settled for the call, on Solana the prepaid
+// amount (charged is what the call used; credit is the wallet's TokenJet balance after it).
+function receiptFields(r) {
+  return {
+    usdc: r?.success ? usdc(r.amount) : 0,
+    amount: r?.amount ?? null,
+    tx: r?.transaction ?? null,
+    payer: r?.payer ?? null,
+    ...(r?.charged != null ? { charged: r.charged, credit: r.credit ?? null } : {}),
+  };
+}
+
+function usageFields(u) {
+  return { prompt_tokens: u?.prompt_tokens, completion_tokens: u?.completion_tokens, cached_tokens: u?.prompt_tokens_details?.cached_tokens };
+}

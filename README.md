@@ -1,0 +1,139 @@
+# dsh-plugin-tokenjet-x402
+
+A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) plugin that pays for every model call with USDC, on Base or Solana, over [x402](https://www.x402.org/). There is no account and no API key: your agent works as usual, and each model request is a separate onchain payment to [TokenJet](https://tokenjet.io) for what it used.
+
+- Models: DeepSeek V4.1 Flash and DeepSeek V4 Pro.
+- Price: TokenJet's per-token price, at least 0.001 USDC per call. A short agent step usually costs the minimum.
+- Your wallet key stays on your computer. The plugin signs with it locally and never sends it anywhere.
+- Spending is capped: 1 USDC per dsh process and 0.5 USDC per call by default.
+
+```
+dsh agent ── chat completions ──▶ 127.0.0.1:4402/v1 (this plugin, inside dsh)
+  API key = your wallet key          │ 1. asks TokenJet for a quote (HTTP 402)
+                                     │ 2. signs a payment for it with your key
+                                     │ 3. streams the answer back, records the receipt
+                                     ▼
+                              https://api.tokenjet.io/x402
+```
+
+## Install
+
+You need dsh 0.2.2-rc.5 (the plugin API changes between dsh releases), Node 24.9 or later, and a wallet holding a little USDC:
+
+- **Base**: any Base mainnet wallet, for example from MetaMask or Coinbase Wallet. No ETH is needed.
+- **Solana**: any Solana wallet, for example Phantom. No SOL is needed.
+
+A few cents of USDC lasts for dozens of agent steps. Use a separate wallet for the agent and keep only what you are willing to spend in it.
+
+**Desktop or Web UI.** Open **Plugins → Add plugin**, enter `dsh-plugin-tokenjet-x402`, **Install**, then **Enable now**. dsh warns that plugins run with your permissions: this one runs the local payment proxy.
+
+**Command line.** Name the profile to install into (`desktop` is the Desktop app's):
+
+```bash
+dsh plugin --profile <profile> add dsh-plugin-tokenjet-x402
+```
+
+On its first start, the plugin adds two model providers next to your others, exactly as Settings → Models would. It never replaces an existing provider:
+
+| Provider | Models | API key |
+|---|---|---|
+| TokenJet x402 | DeepSeek V4.1 Flash · x402, DeepSeek V4 Pro · x402 | A Base wallet's private key: `0x` and 64 hex digits |
+| TokenJet x402 · Solana | DeepSeek V4.1 Flash · x402 Solana, DeepSeek V4 Pro · x402 Solana | A Solana wallet's secret key in base58, as Phantom exports it |
+
+Enter the key as that provider's API key on the **Models** page; dsh stores it like any other key. On the command line you can export it instead, as `TOKENJET_X402_PRIVATE_KEY` (Base) or `TOKENJET_X402_SOLANA_PRIVATE_KEY` (Solana). Set up one provider or both.
+
+The plugin makes DeepSeek V4.1 Flash on the Base provider the default model. A model you pick yourself wins, so to pay from Solana, pick a "· x402 Solana" model.
+
+## Use
+
+Pick an x402 model and give the agent a task. Each paid call prints one line on the command line:
+
+```
+[x402] #3 deepseek-v4.1-flash  0.001000 USDC  in 7132 / out 120 tok  5.2s  https://basescan.org/tx/0x…  total 0.003000 USDC
+```
+
+The agent can also report its own spending: the plugin adds a read-only `x402_spending` tool, so "how much have you spent?" works.
+
+**Live payments page.** <http://127.0.0.1:4402/> shows each call as it is quoted, signed, streamed and settled, with the amount, tokens, time and a link to the transaction. Add `?lang=en` for English. It covers this dsh process from its start, both chains.
+
+Every receipt is also appended to `~/.tokenjet-x402/payments.jsonl`, readable by you only.
+
+To try it on a small task, [`examples/cart`](examples/cart) is a shopping cart with 3 of its 6 tests failing. Copy it, open the copy as the workspace and ask the agent to fix it:
+
+> The tests in this repo fail. Run npm test, fix the bugs in cart.js without changing the tests, run the tests again to confirm they pass, then call x402_spending to report what this cost.
+
+A run takes about seven paid calls and 0.007 USDC on Base.
+
+## How payment works
+
+**Base** (scheme `upto`): the plugin signs an authorization for the call's maximum. TokenJet runs the model and then charges only what the call used; the rest of the authorization is never taken. The wallet must hold the maximum, not only the charge.
+
+**Solana** (scheme `exact`): a signed Solana transaction expires within about a minute, too soon to wait for the answer, so TokenJet settles the call's maximum *before* the model runs. What the call did not use stays with TokenJet as credit for your wallet, and the plugin names your wallet on each later call so the quote is the maximum less that credit. In practice the first call pays a few cents and later calls pay about 0.001 USDC each until the credit runs out. If a call fails after payment, the whole amount becomes credit. Credit does not expire, but cannot be withdrawn. In the log line and on the payments page, the amount is what left the wallet; `used` is what the call cost and `credit` is the wallet's TokenJet balance after it.
+
+The maximum depends on the request's size and the model's output cap, priced as if no input were cached. A long context therefore costs more to authorize than it is charged. The plugin's models set a 256K-token context window and a 32,768-token output cap, which keep a Flash quote under 0.1 USDC and a Pro quote around 0.3 USDC.
+
+Full protocol details: [x402 at TokenJet](https://tokenjet.io/docs/x402/).
+
+## Settings
+
+Set these on the plugin entry (`tokenjet-x402`) in your profile's `cordis.patch.yml`, or per run with `--patch`. Most people need none of them:
+
+```yaml
+- id: tokenjet-x402
+  config:
+    budgetUsdc: 5
+    maxPerRequestUsdc: 0.5
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `budgetUsdc` | `1` | Total USDC this dsh process may spend, across its sessions and both chains. Once reached, calls fail and the agent stops without paying. |
+| `maxPerRequestUsdc` | `0.5` | The most one payment may be signed for, whatever TokenJet quotes. |
+| `port` | `4402` | Local proxy port. A provider added on a later start uses it; an existing one keeps its base URL, so change that on the Models page too. |
+| `upstream` | `https://api.tokenjet.io` | TokenJet origin. |
+| `privateKeyEnv` | `TOKENJET_X402_PRIVATE_KEY` | The Base provider's key name: the Models page stores the key under it, and the command line reads the variable of this name. |
+| `solanaPrivateKeyEnv` | `TOKENJET_X402_SOLANA_PRIVATE_KEY` | The same, for the Solana provider. |
+| `ledgerPath` | `~/.tokenjet-x402/payments.jsonl` | Where receipts are appended. |
+| `rpcUrl` | public Base RPC | Base RPC, for the Permit2 allowance check when signing and the balance on the payments page. |
+| `solanaRpcUrl` | public Solana RPC | Solana RPC, for signing (recent blockhash) and the balance. |
+| `solanaNetwork`, `solanaAsset`, `solanaExplorer` | Solana mainnet, USDC, Solscan | For testing against another Solana network. |
+
+## Troubleshooting
+
+Each of these stops the agent at once, without retrying and without paying.
+
+| What dsh shows | Cause and fix |
+|---|---|
+| `MISSING_CREDENTIAL … no credential for provider route "tokenjet-x402"` | No wallet key yet. Enter it as the provider's API key on the Models page, or export the variable on the command line. |
+| `AUTH: 401 No payer wallet key …` | The key is neither a Base private key nor a Solana secret key. Correct it on the Models page. |
+| `QUOTA: 402 … x402 payment refused (insufficient_funds) … holds 0.000000 USDC …; this call needs up to … USDC` | The wallet holds less than the call's maximum. Send it USDC on that chain. On Solana the reason reads `transaction_simulation_failed`; the message still shows the balance and what the call needs. |
+| `QUOTA: 402 … quote of … USDC for this call is above maxPerRequestUsdc` | The context has grown too large for one payment. Start a new session, or raise `maxPerRequestUsdc`. Desktop only says "Request quota exhausted"; the reason is in the session's trajectory. |
+| `QUOTA: 402 … x402 budget exhausted` | `budgetUsdc` is reached. Restart dsh, or raise it. |
+| `[x402] port 4402 is taken …` at start | Another dsh with this plugin is running. This process's calls then go through its proxy and count against its budget, though still paid from this process's key. Stop the other one, or set another `port`. |
+| `[x402] no editable llm-pi-ai entry …` at start | The profile's model settings could not be written. Add an "OpenAI completions" provider by hand on the Models page: base URL `http://127.0.0.1:4402/v1`, models `deepseek-v4.1-flash` and `deepseek-v4-pro`, API key your wallet key. |
+
+## Security
+
+- The wallet key is the provider's API key, so dsh sends it only to the local proxy at `127.0.0.1:4402`. The proxy uses it to sign and never forwards it: requests to TokenJet carry only the signed payment (and, on Solana, the wallet's public address).
+- The proxy listens on loopback only and answers only requests addressed to `127.0.0.1` or `localhost`, so a web page cannot reach it through DNS rebinding. Without the key, a request to it is refused.
+- Payments are capped by `maxPerRequestUsdc` and `budgetUsdc` whatever the server quotes. Calls running at the same time are checked against the budget before they pay, so parallel calls can overshoot it by up to one call each.
+- Keep only what you are willing to spend in the agent's wallet.
+
+Report security issues privately to security@tokenjet.io.
+
+## Uninstall
+
+Turn the plugin off or uninstall it on the Plugins page (`dsh plugin --profile <profile> remove dsh-plugin-tokenjet-x402` on the command line). The two providers stay on the Models page, holding your keys: delete them there.
+
+## Development
+
+```bash
+npm install
+npm test
+```
+
+The tests run the proxy against a fake TokenJet with throwaway keys; no network or funds are involved. To try local changes in dsh, add this folder by its path instead of the package name (`dsh plugin --profile <name> add "$PWD"`); dsh links it, so edits take effect when the plugin reloads.
+
+## License
+
+[MIT](LICENSE)
