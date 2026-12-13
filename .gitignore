@@ -1,3 +1,16 @@
+# Dependencies, npm pack output and test artifacts
 node_modules/
 *.tgz
+/pack.json
+coverage/
+*.log
 .DS_Store
+
+# Local credentials and payment receipts
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.template
+.tokenjet-x402/
+payments.jsonl
