@@ -37,6 +37,19 @@
   .conn { margin-left: auto; font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
   .conn::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
   .conn.live::before { background: var(--green); box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 25%, transparent); }
+  .tools { display: flex; align-items: center; gap: 8px; }
+  .tools button, .tools a {
+    font: inherit; font-size: 13px; color: var(--muted); background: var(--card);
+    border: 1px solid var(--line); border-radius: 8px; padding: 3px 10px; cursor: pointer; text-decoration: none;
+  }
+  .tools button:hover, .tools a:hover { color: var(--text); }
+  .langs { display: inline-flex; }
+  .tools .langs a { border-radius: 0; }
+  .tools .langs a:first-child { border-radius: 8px 0 0 8px; }
+  .tools .langs a:last-child { border-radius: 0 8px 8px 0; margin-left: -1px; }
+  .tools .langs a.on { color: var(--text); font-weight: 600; background: var(--line); cursor: default; }
+  .tools button.armed { color: var(--red); border-color: currentColor; }
+  .tools button:disabled { opacity: .5; cursor: default; }
   .sub { padding: 2px 20px 0; color: var(--muted); font-size: 13px; }
   .sub .wallet { font-family: var(--mono); }
 
@@ -92,6 +105,10 @@
   <h1 data-t="title"></h1>
   <span id="nets"><span class="net">Base</span></span>
   <span class="conn" id="conn"></span>
+  <span class="tools">
+    <span class="langs"><a id="lang-zh" href="?lang=zh" lang="zh-CN">中文</a><a id="lang-en" href="?lang=en" lang="en">EN</a></span>
+    <button type="button" id="reset"></button>
+  </span>
 </header>
 <div class="sub"><span data-t="subtitle"></span><span id="walletLine"></span></div>
 
@@ -105,7 +122,10 @@
 <main id="feed"><div class="empty" id="empty" data-t="empty"></div></main>
 
 <script>
-const lang = new URLSearchParams(location.search).get("lang") === "en" ? "en" : "zh";
+// ?lang=zh or ?lang=en picks the language; without it the page follows the browser.
+const asked = new URLSearchParams(location.search).get("lang");
+const lang = asked === "en" || asked === "zh" ? asked
+  : (navigator.languages ?? [navigator.language]).map((l) => l.toLowerCase()).find((l) => l.startsWith("zh") || l.startsWith("en"))?.startsWith("en") ? "en" : "zh";
 const T = {
   zh: {
     title: "x402 实时支付", subtitle: "Agent 的每次模型调用，都是一笔链上的 USDC 付款", wallet: "付款钱包 ",
@@ -114,6 +134,8 @@ const T = {
     s_quote: "请求报价", s_signed: "已签名授权，模型运行中", s_stream: "模型输出中，结算中", s_settled: "已结算上链", s_failed: "未扣款",
     cap: (m) => `授权上限 ${m} USDC`, capPaid: (m) => `授权上限 ${m}，按实际用量扣款`,
     prepaid: (u, c) => `预付，实际用量 ${u}，TokenJet 余额 ${c}`,
+    reset: "清空", resetConfirm: "确认清空？", resetFailed: "清空失败",
+    resetTip: "清空本页的调用记录和统计，用于开始新的演示。预算、账本和链上记录不受影响。",
     paren: (s) => `（${s}）`, input: "输入", cached: (p) => `缓存 ${p}%`, output: "输出", sec: (s) => `${s} 秒`, tx: "链上交易",
   },
   en: {
@@ -123,12 +145,16 @@ const T = {
     s_quote: "Getting a quote", s_signed: "Authorization signed, model running", s_stream: "Streaming, settling", s_settled: "Settled on-chain", s_failed: "Not charged",
     cap: (m) => `Authorized up to ${m} USDC`, capPaid: (m) => `Authorized up to ${m}, charged for actual use`,
     prepaid: (u, c) => `prepaid; used ${u}, TokenJet credit ${c}`,
+    reset: "Reset", resetConfirm: "Clear the page?", resetFailed: "Reset failed",
+    resetTip: "Clear this page's calls and totals to start a new demo. The budget, ledger and on-chain records are kept.",
     paren: (s) => ` (${s})`, input: "in", cached: (p) => `${p}% cached`, output: "out", sec: (s) => `${s}s`, tx: "Transaction",
   },
 }[lang];
 document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
 document.title = T.title;
 for (const el of document.querySelectorAll("[data-t]")) el.textContent = T[el.dataset.t];
+document.getElementById(`lang-${lang}`).classList.add("on");
+document.getElementById(`lang-${lang}`).setAttribute("aria-current", "true");
 
 const MODELS = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash", "deepseek-v4-pro": "DeepSeek V4 Pro" };
 const $ = (id) => document.getElementById(id);
@@ -139,6 +165,8 @@ const int = (n) => Number(n).toLocaleString("en-US");
 const clock = (iso) => new Date(iso).toLocaleTimeString(lang === "en" ? "en-GB" : "zh-CN", { hour12: false });
 const short = (h) => `${h.slice(0, 8)}…${h.slice(-6)}`;
 
+// The page shows what happened since it was last cleared; the budget counts everything.
+let shownFrom = { id: 0, calls: 0, spentUsdc: 0 };
 let explorer = "https://basescan.org/tx/", budget = null, calls = new Map(), replaying = true;
 // Every payer wallet seen, in order: address -> { network, usdc }. Base and Solana can both pay in one run.
 let wallets = new Map(), firstNet = "Base";
@@ -162,14 +190,15 @@ function showWallets() {
 
 function reset(hello) {
   explorer = hello.explorer; budget = hello.budgetUsdc; calls = new Map();
+  shownFrom = hello.shownFrom ?? { id: 0, calls: 0, spentUsdc: 0 };
   firstNet = hello.network; wallets = new Map(); showWallets();
   $("feed").replaceChildren($("empty")); $("empty").hidden = false;
-  totals(0, 0);
+  totals(shownFrom.spentUsdc, shownFrom.calls);
 }
 
 function totals(spent, n) {
-  $("spent").textContent = usd(spent);
-  $("calls").textContent = n;
+  $("spent").textContent = usd(Math.max(0, spent - shownFrom.spentUsdc));
+  $("calls").textContent = n - shownFrom.calls;
   if (budget != null) {
     $("left").textContent = usd(Math.max(0, budget - spent));
     $("budgetOf").textContent = T.of(budget);
@@ -210,7 +239,7 @@ function render(c) {
     ? T.prepaid(usd(c.charged / 1e6), usd((c.credit ?? 0) / 1e6))
     : c.maxUsdc != null ? (c.phase === "settled" ? T.capPaid(usd(c.maxUsdc)) : T.cap(usd(c.maxUsdc))) : "";
   c.el.innerHTML =
-    `<div class="row1"><span class="num">#${c.id}</span><span class="status">${icon}${label}</span>` +
+    `<div class="row1"><span class="num">#${c.id - shownFrom.id}</span><span class="status">${icon}${label}</span>` +
     (c.network ? `<span class="chain ${chainClass(c.network)}">${esc(c.network)}</span>` : "") +
     `<span class="time">${c.time ? clock(c.time) : ""}</span></div>` +
     `<div class="row2"><span class="amount">${amount}</span><span class="unit">USDC</span>${cap ? `<span class="cap">${cap}</span>` : ""}</div>` +
@@ -219,21 +248,25 @@ function render(c) {
     (c.tx ? `<a class="tx" href="${c.explorer ?? explorer}${c.tx}" target="_blank" rel="noopener">${T.tx} <code>${short(c.tx)}</code> ↗</a>` : "");
 }
 
+// A call that began before the page was cleared gets no card; its payment still counts toward the budget.
+const before = (d) => d.id <= shownFrom.id;
 const on = {
   // The server replays its history right after hello; anything after a short pause is live.
   hello: (d) => { replaying = true; reset(d); setTimeout(() => (replaying = false), 300); },
   start: (d) => {
+    if (before(d)) return;
     const c = card(d.id); Object.assign(c, d, { phase: "quote" });
     if (d.wallet) { const w = wallets.get(d.wallet) ?? {}; wallets.set(d.wallet, { ...w, network: d.network ?? w.network }); showWallets(); }
     render(c);
   },
-  quote: (d) => { const c = card(d.id); c.maxUsdc = d.maxUsdc; c.phase = "signed"; render(c); },
-  paid: (d) => { const c = card(d.id); c.phase = "stream"; render(c); },
+  quote: (d) => { if (before(d)) return; const c = card(d.id); c.maxUsdc = d.maxUsdc; c.phase = "signed"; render(c); },
+  paid: (d) => { if (before(d)) return; const c = card(d.id); c.phase = "stream"; render(c); },
   settled: (d) => {
-    const c = card(d.id); Object.assign(c, d, { phase: "settled", flash: !replaying }); render(c);
     totals(d.spentUsdc, d.calls);
+    if (before(d)) return;
+    const c = card(d.id); Object.assign(c, d, { phase: "settled", flash: !replaying }); render(c);
   },
-  failed: (d) => { const c = card(d.id); Object.assign(c, d, { phase: "failed" }); render(c); },
+  failed: (d) => { if (before(d)) return; const c = card(d.id); Object.assign(c, d, { phase: "failed" }); render(c); },
   balance: (d) => { const w = wallets.get(d.wallet) ?? {}; wallets.set(d.wallet, { ...w, usdc: d.usdc }); showWallets(); },
 };
 
@@ -245,6 +278,28 @@ function connect() {
 }
 $("conn").textContent = T.offline;
 connect();
+
+// Two clicks: the first arms the button for a few seconds, the second clears.
+const resetBtn = $("reset");
+resetBtn.textContent = T.reset; resetBtn.title = T.resetTip;
+let armed = null;
+const disarm = () => { clearTimeout(armed); armed = null; resetBtn.classList.remove("armed"); resetBtn.textContent = T.reset; };
+resetBtn.addEventListener("click", async () => {
+  if (!armed) {
+    resetBtn.classList.add("armed"); resetBtn.textContent = T.resetConfirm;
+    armed = setTimeout(disarm, 3000);
+    return;
+  }
+  disarm(); resetBtn.disabled = true;
+  try {
+    const r = await fetch("/reset", { method: "POST" });
+    if (!r.ok) throw new Error(r.status);
+  } catch {
+    resetBtn.textContent = T.resetFailed; setTimeout(() => (resetBtn.textContent = T.reset), 2000);
+  } finally {
+    resetBtn.disabled = false;
+  }
+});
 
 // Tick the elapsed time on calls still in flight.
 setInterval(() => { for (const c of calls.values()) if (c.phase !== "settled" && c.phase !== "failed") render(c); }, 200);

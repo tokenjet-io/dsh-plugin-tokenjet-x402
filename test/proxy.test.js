@@ -254,3 +254,35 @@ test("replays the payments feed to a new viewer", async () => {
   assert.match(text, /event: settled/);
   await p.close();
 });
+
+test("clears the payments page only from the page itself, and keeps the budget", async () => {
+  const p = await startProxy();
+  const receipt = { success: true, amount: "1000", transaction: "0x3", payer: evmAddress };
+  reply = () => ({ status: 200, headers: { "content-type": "application/json", "payment-response": b64(receipt) }, body: { usage } });
+  await call(p.port, { key: evmKey, body: chat });
+  const reset = (origin) =>
+    new Promise((ok, no) => {
+      const headers = origin ? { origin } : {};
+      const req = request({ host: "127.0.0.1", port: p.port, method: "POST", path: "/reset", headers }, (res) => (res.resume(), ok(res.statusCode)));
+      req.on("error", no);
+      req.end();
+    });
+  assert.equal(await reset(), 403);
+  assert.equal(await reset("https://attacker.example"), 403);
+  assert.equal(await reset(`http://127.0.0.1:${p.port}`), 204);
+  const text = await new Promise((ok, no) => {
+    const req = request({ host: "127.0.0.1", port: p.port, path: "/events" }, (res) => {
+      let buf = "";
+      res.on("data", (c) => {
+        buf += c;
+        if (buf.includes("event: hello")) setTimeout(() => (req.destroy(), ok(buf)), 50);
+      });
+    });
+    req.on("error", (e) => (e.code === "ECONNRESET" ? null : no(e)));
+    req.end();
+  });
+  assert.match(text, /"shownFrom":\{"id":1,"calls":1,"spentUsdc":0\.001\}/);
+  assert.doesNotMatch(text, /event: settled/);
+  assert.equal(p.proxy.summary().calls, 1, "the budget still counts the call");
+  await p.close();
+});

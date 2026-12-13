@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The payments page has a Reset button that clears its calls and totals before a new demo (two clicks). The budget, the ledger and `x402_spending` still count every call since dsh started.
+- The payments page follows the browser language, with a 中文 | EN switch; `?lang=zh` and `?lang=en` pick one.
+
 ## 0.1.0
 
 First release.

@@ -64,6 +64,9 @@ export function createPaymentProxy(opts) {
     for (const v of viewers) v.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
   };
   let callSeq = 0;
+  // Where the page was last cleared (POST /reset): it shows calls and spending after this point.
+  // Budget, ledger and x402_spending still count everything since dsh started.
+  let shownFrom = { id: 0, calls: 0, spentUsdc: 0 };
   // The call being paid, so the 402 quote seen inside @x402/fetch is attributed to it.
   const current = new AsyncLocalStorage();
   const watchQuote = (input, init) =>
@@ -326,6 +329,14 @@ export function createPaymentProxy(opts) {
     await record({ ...entry, ...receiptFields(receipt), ...usageFields(usage), ms: performance.now() - t0 });
   }
 
+  const hello = () => ({
+    network: lastWallet?.chainName ?? "Base",
+    explorer: lastWallet?.explorer ?? EXPLORER,
+    budgetUsdc: opts.budgetUsdc,
+    upstream,
+    shownFrom,
+  });
+
   const server = createServer(async (req, res) => {
     try {
       if (!LOOPBACK_HOST.test(req.headers.host ?? "")) return fail(res, 403, "the x402 proxy only answers on 127.0.0.1", "forbidden");
@@ -337,13 +348,23 @@ export function createPaymentProxy(opts) {
       }
       if (req.method === "GET" && path === "/events") {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-        res.write(`event: hello\ndata: ${JSON.stringify({ network: lastWallet?.chainName ?? "Base", explorer: lastWallet?.explorer ?? EXPLORER, budgetUsdc: opts.budgetUsdc, upstream })}\n\n`);
+        res.write(`event: hello\ndata: ${JSON.stringify(hello())}\n\n`);
         for (const { type, data } of events) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
         viewers.add(res);
         const ping = setInterval(() => res.write(": ping\n\n"), 15000);
         req.on("close", () => (clearInterval(ping), viewers.delete(res)));
         if (lastWallet) reportBalance(lastWallet.account.address);
         return;
+      }
+      if (req.method === "POST" && path === "/reset") {
+        // Only the page itself may clear it: a form on another site posts with its own Origin.
+        if (req.headers.origin !== `http://${req.headers.host}`) return fail(res, 403, "reset only from the payments page", "forbidden");
+        shownFrom = { id: callSeq, calls: payments.length, spentUsdc: spent() };
+        events.length = 0;
+        for (const v of viewers) v.write(`event: hello\ndata: ${JSON.stringify(hello())}\n\n`);
+        if (lastWallet) reportBalance(lastWallet.account.address);
+        res.writeHead(204);
+        return res.end();
       }
       if (req.method === "GET" && path === "/v1/models") {
         const r = await fetch(`${upstream}/x402/v1/models`);

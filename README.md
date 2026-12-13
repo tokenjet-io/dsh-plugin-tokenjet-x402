@@ -54,7 +54,7 @@ Pick an x402 model and give the agent a task. Each paid call prints one line on 
 
 The agent can also report its own spending: the plugin adds a read-only `x402_spending` tool, so "how much have you spent?" works.
 
-**Live payments page.** <http://127.0.0.1:4402/> shows each call as it is quoted, signed, streamed and settled, with the amount, tokens, time and a link to the transaction. Add `?lang=en` for English. It covers this dsh process from its start, both chains.
+**Live payments page.** <http://127.0.0.1:4402/> shows each call as it is quoted, signed, streamed and settled, with the amount, tokens, time and a link to the transaction. It follows the browser language; switch with 中文 | EN at the top, or add `?lang=zh` or `?lang=en`. **Reset** (click twice) clears the page before a new demo; the budget, the ledger and `x402_spending` still count every call. It covers this dsh process from its start, both chains.
 
 Every receipt is also appended to `~/.tokenjet-x402/payments.jsonl`, readable by you only.
 
