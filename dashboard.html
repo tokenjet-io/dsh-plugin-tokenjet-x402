@@ -222,7 +222,7 @@ function card(id) {
 function render(c) {
   const done = c.phase === "settled" || c.phase === "failed";
   c.el.className = `call ${done ? c.phase : "pending"}${c.el.classList.contains("new") ? " new" : ""}${c.flash ? " flash" : ""}`;
-  const label = T["s_" + c.phase];
+  const label = c.uncertain ? (lang === "zh" ? "支付待确认" : "Payment unconfirmed") : T["s_" + c.phase];
   const icon = done ? (c.phase === "settled" ? "✓" : "✕") : '<i class="spin"></i>';
   const secs = done ? c.ms / 1000 : (performance.now() - c.t0) / 1000;
   const model = MODELS[c.model] ?? c.model ?? "";
@@ -233,7 +233,7 @@ function render(c) {
     meta += ` · ${T.output} ${int(c.completion_tokens ?? 0)}`;
   }
   if (secs != null && !Number.isNaN(secs)) meta += ` · ${T.sec(secs.toFixed(1))}`;
-  const amount = c.phase === "settled" ? usd(c.usdc) : c.phase === "failed" ? "0" : "…";
+  const amount = c.phase === "settled" ? usd(c.usdc) : c.phase === "failed" && !c.uncertain ? "0" : "…";
   // Solana prepays: the amount is what left the wallet, then what the call used and the credit left.
   const cap = c.phase === "settled" && c.charged != null
     ? T.prepaid(usd(c.charged / 1e6), usd((c.credit ?? 0) / 1e6))

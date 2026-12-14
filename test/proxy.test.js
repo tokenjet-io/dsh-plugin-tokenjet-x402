@@ -55,6 +55,8 @@ async function startProxy(over = {}) {
   const lines = [];
   const proxy = createPaymentProxy({
     upstream: upstreamUrl,
+    rpcUrl: "http://127.0.0.1:1",
+    solanaRpcUrl: "http://127.0.0.1:1",
     budgetUsdc: 1,
     maxPerRequestUsdc: 0.5,
     ledgerPath: join(dir, `ledger-${Math.random().toString(36).slice(2)}.jsonl`),
@@ -285,4 +287,61 @@ test("clears the payments page only from the page itself, and keeps the budget",
   assert.doesNotMatch(text, /event: settled/);
   assert.equal(p.proxy.summary().calls, 1, "the budget still counts the call");
   await p.close();
+});
+
+// Exercise the actual x402 SDK with a throwaway signer, a local mint and a gateway-provided blockhash.
+for (const mode of ["blockhash", "offline", "lost reply", "pending"]) {
+  test(`Solana ${mode}: only reads are retried and payment errors are not quota errors`, async (t) => {
+    const methods = [];
+    const rpc = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const { method, id } = JSON.parse(raw);
+      methods.push(method);
+      if (methods.length === 1 || mode === "offline") return req.socket.destroy();
+      const mint = Buffer.alloc(82);
+      mint[44] = 6;
+      mint[45] = 1;
+      res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: {
+        data: [mint.toString("base64"), "base64"], executable: false, lamports: 1, rentEpoch: 0, space: 82,
+        owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      } } }));
+    });
+    await new Promise((ok) => rpc.listen(0, "127.0.0.1", ok));
+    const p = await startProxy({ solanaRpcUrl: `http://127.0.0.1:${rpc.address().port}` });
+    t.after(async () => { rpc.close(); rpc.closeAllConnections(); await p.close(); });
+    const quote = { x402Version: 2, error: "payment required", resource: { url: upstreamUrl + "/x402/v1/chat/completions" },
+      accepts: [{ scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", amount: "1000",
+        asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", payTo: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
+        maxTimeoutSeconds: 60, extra: { feePayer: "CKPKJWNdJEqa81x7CkZ14BVPiY6y16Sxs7owznqtWYp5",
+          recentBlockhash: solanaAddress, lastValidBlockHeight: "1234" } }] };
+    let signed = 0;
+    reply = (req) => {
+      if (!req.headers["payment-signature"]) return { status: 402, headers: { "payment-required": b64(quote) }, body: quote };
+      signed++;
+      if (mode === "lost reply") { req.socket.destroy(); return { status: 503, body: {} }; }
+      const error = mode === "pending" ? "Settlement failed: settlement_pending" : "Payment invalid: solana_blockhash_not_found";
+      return { status: 402, headers: { "payment-required": b64(quote) }, body: { ...quote, error } };
+    };
+    const r = await call(p.port, { key: solanaKey, body: chat });
+    assert.equal(r.status, 422, r.text);
+    assert.equal(JSON.parse(r.text).error.code, mode === "offline" ? "x402_network_error" :
+      mode === "blockhash" ? "x402_blockhash_not_found" : "x402_payment_unknown", r.text);
+    assert.deepEqual(methods, ["getAccountInfo", "getAccountInfo"]);
+    assert.equal(signed, mode === "offline" ? 0 : 1);
+  });
+}
+
+test("an interrupted Solana stream keeps the prepayment receipt from the headers", async (t) => {
+  const p = await startProxy();
+  t.after(p.close);
+  const receipt = { success: true, amount: "1000", transaction: "5header", payer: solanaAddress };
+  reply = () => ({
+    status: 200,
+    headers: { "content-type": "text/event-stream", "payment-response": b64(receipt) },
+    body: ["data: {}\n\n"],
+  });
+  await call(p.port, { key: solanaKey, body: { ...chat, stream: true } });
+  assert.equal(p.proxy.summary().spentUsdc, 0.001);
+  assert.equal(p.proxy.summary().recent[0].tx, "https://solscan.io/tx/5header");
 });

@@ -32,6 +32,19 @@ const isEvmKey = (k) => /^0x[0-9a-fA-F]{64}$/.test(k);
 const isSolanaKey = (k) => /^[1-9A-HJ-NP-Za-km-z]{86,90}$/.test(k);
 const usdc = (atomic) => Number(formatUnits(BigInt(atomic ?? 0), 6));
 const DASHBOARD = new URL("./dashboard.html", import.meta.url);
+// ExactSvmScheme reads the mint and (for older gateways) the blockhash before signing.
+// This local signer never submits a transaction. Never retry the paid HTTP request.
+class SolanaPayment extends ExactSvmScheme {
+  async createPaymentPayload(...args) {
+    try {
+      return await super.createPaymentPayload(...args);
+    } catch (error) {
+      if (!/fetch failed|ECONNRESET|ETIMEDOUT/i.test(error.message)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return super.createPaymentPayload(...args);
+    }
+  }
+}
 // The proxy listens on loopback only. A web page that rebinds its own domain to 127.0.0.1 still
 // sends its domain in Host, so anything but a loopback name is refused.
 const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i;
@@ -69,9 +82,14 @@ export function createPaymentProxy(opts) {
   let shownFrom = { id: 0, calls: 0, spentUsdc: 0 };
   // The call being paid, so the 402 quote seen inside @x402/fetch is attributed to it.
   const current = new AsyncLocalStorage();
-  const watchQuote = (input, init) =>
-    fetch(input, init).then((r) => {
-      const call = current.getStore();
+  const watchQuote = async (input, init) => {
+    const call = current.getStore();
+    const headers = new Headers(init?.headers ?? input.headers);
+    if (call && (headers.has("payment-signature") || headers.has("x-payment"))) {
+      if (call.submitted) throw Error("Duplicate payment submission blocked");
+      call.submitted = true;
+    }
+    return fetch(input, { ...init, redirect: "error" }).then((r) => {
       if (call && r.status === 402) {
         try {
           const accepts = JSON.parse(Buffer.from(r.headers.get("payment-required") ?? "", "base64").toString()).accepts ?? [];
@@ -81,6 +99,7 @@ export function createPaymentProxy(opts) {
       }
       return r;
     });
+  };
   /** @type {Map<string, { account: { address: string }, solana: boolean, network: string, chainName: string, explorer: string, pay: typeof fetch }>} */
   const wallets = new Map();
   let lastWallet = null;
@@ -97,7 +116,7 @@ export function createPaymentProxy(opts) {
         chainName: "Solana",
         explorer: sol.explorer,
         pay: wrapFetchWithPaymentFromConfig(watchQuote, {
-          schemes: [{ network: sol.network, client: new ExactSvmScheme(signer, { rpcUrl: sol.rpcUrl }) }],
+          schemes: [{ network: sol.network, client: new SolanaPayment(signer, { rpcUrl: sol.rpcUrl }) }],
           // The SDK pays only in assets it knows (USDC); a configured test token is allowed under the same cap.
           spendControls:
             sol.usdc === SOLANA.usdc
@@ -150,7 +169,7 @@ export function createPaymentProxy(opts) {
     const total = spent();
     emit(entry.usdc > 0 || entry.tx ? "settled" : "failed", {
       ...entry,
-      ...(entry.tx ? {} : { message: "no settlement receipt" }),
+      ...(entry.tx ? {} : { uncertain: true, message: "Missing settlement receipt. 未收到结算回执，请核对钱包交易记录。" }),
       spentUsdc: total,
       calls: payments.length,
     });
@@ -209,17 +228,25 @@ export function createPaymentProxy(opts) {
     const t0 = performance.now();
     const id = ++callSeq;
     emit("start", { id, time: new Date().toISOString(), model: body.model, bytes: raw.length, wallet: account.address, network: wallet.chainName });
-    const failed = (message) => emit("failed", { id, model: body.model, message, ms: performance.now() - t0 });
+    const failed = (message, uncertain = false) => emit("failed", { id, model: body.model, message, uncertain, ms: performance.now() - t0 });
+    const call = { id, network: wallet.network, submitted: false };
+    // Use a non-retryable response. A lost reply does not establish whether payment settled.
+    const paymentError = (code, message, uncertain = false) => {
+      failed(message, uncertain);
+      return fail(res, 422, message, code);
+    };
+    const unknownPayment = () => paymentError("x402_payment_unknown",
+      "Payment status unknown. Check wallet activity before retrying. 支付结果待确认，请先核对钱包交易记录。", true);
     let up;
     try {
-      up = await current.run({ id, network: wallet.network }, () => pay(`${upstream}/x402/v1/chat/completions`, {
+      up = await current.run(call, () => pay(`${upstream}/x402/v1/chat/completions`, {
         method: "POST",
         // Solana: name the wallet so the quote is the maximum less its TokenJet credit.
         headers: { "content-type": "application/json", ...(wallet.solana ? { "x402-payer": account.address } : {}) },
         body: raw,
       }));
     } catch (e) {
-      opts.log(`payment failed before the call: ${e.message}`);
+      if (call.submitted) return unknownPayment();
       // The quote is above maxPerRequestUsdc: say how far, from an unpaid request for the same body.
       if (/maxAmountPerPayment/.test(e.message)) {
         let quote = "";
@@ -240,10 +267,10 @@ export function createPaymentProxy(opts) {
         failed(message);
         return fail(res, 402, message, "insufficient_quota");
       }
-      failed(`payment not made: ${e.message}`);
-      return fail(res, 402, `x402 payment not made from ${account.address}: ${e.message}`, "insufficient_quota");
+      if (/fetch failed|ECONNRESET|ETIMEDOUT|timeout/i.test(e.message))
+        return paymentError("x402_network_error", "Network request failed before payment. Check gateway and RPC connectivity. 未提交付款，请检查网关和 RPC 连接。");
+      return paymentError("x402_payment_error", `Payment preparation failed: ${e.message}`);
     }
-    emit("paid", { id });
     const entry = {
       id,
       time: new Date().toISOString(),
@@ -255,13 +282,17 @@ export function createPaymentProxy(opts) {
       status: up.status,
     };
     if (up.status === 402) {
-      // The paid retry was refused (no funds, bad signature, settlement failed): nothing was charged.
       let reason = "payment refused", quote;
       try {
         const j = JSON.parse(await up.text());
         reason = String(j.error?.message ?? j.error ?? reason).replace(/^Payment invalid: /, "");
         quote = (j.accepts?.find((a) => a.network === wallet.network) ?? j.accepts?.[0])?.amount;
       } catch {}
+      if (/settlement_pending|facilitator_unavailable/i.test(reason) || (call.submitted && reason === "payment refused")) return unknownPayment();
+      if (/solana_blockhash_not_found|BlockhashNotFound/i.test(reason))
+        return paymentError("x402_blockhash_not_found", "Solana could not verify the blockhash. Request a fresh quote. 区块哈希验证失败，未扣款，请重新请求报价。");
+      if (!/insufficient_funds|insufficient_balance/i.test(reason))
+        return paymentError("x402_payment_refused", `Payment refused. 支付验证失败（${reason}）。`);
       let bal = "?";
       try {
         const b = await balanceOf(account.address);
@@ -273,9 +304,17 @@ export function createPaymentProxy(opts) {
         (quote ? `; this call needs up to ${usdc(quote).toFixed(6)} USDC.` : ".");
       opts.log(message);
       failed(message);
-      return fail(res, 402, message, "insufficient_quota");
+      return fail(res, 422, message, "x402_insufficient_funds");
     }
     if (!up.ok) {
+      if (call.submitted) {
+        const message = await up.json().then((j) => j?.error?.message, () => null);
+        if (typeof message === "string" && message.includes("kept as credit"))
+          return paymentError("x402_wallet_credit", message, true);
+        if (typeof message === "string" && message.includes("You were not charged"))
+          return paymentError("x402_upstream_error", message);
+        return unknownPayment();
+      }
       const text = await up.text();
       opts.log(`${body.model} HTTP ${up.status}: ${text.slice(0, 300)}`);
       failed(`HTTP ${up.status}: ${text.slice(0, 200)}`);
@@ -283,10 +322,15 @@ export function createPaymentProxy(opts) {
       return res.end(text);
     }
 
+    emit("paid", { id });
+    const header = up.headers.get("payment-response");
+    let receipt = null;
+    if (header) {
+      try { receipt = decodePaymentResponseHeader(header); } catch {}
+    }
     if (!(up.headers.get("content-type") ?? "").includes("text/event-stream")) {
-      const text = await up.text();
-      const header = up.headers.get("payment-response");
-      const receipt = header ? decodePaymentResponseHeader(header) : null;
+      let text;
+      try { text = await up.text(); } catch { return unknownPayment(); }
       let usage;
       try {
         usage = JSON.parse(text).usage;
@@ -300,7 +344,8 @@ export function createPaymentProxy(opts) {
     // which SSE parsers ignore.
     res.writeHead(up.status, { "content-type": "text/event-stream", "cache-control": "no-cache" });
     const decoder = new TextDecoder();
-    let pending = "", receipt = null, usage;
+    // A Solana prepayment is already in the headers if the final SSE comment never arrives.
+    let pending = "", usage;
     const scan = (line) => {
       if (line.startsWith(": x402-payment-response "))
         receipt = JSON.parse(Buffer.from(line.slice(24).trim(), "base64").toString());

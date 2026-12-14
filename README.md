@@ -95,18 +95,22 @@ Set these on the plugin entry (`tokenjet-x402`) in your profile's `cordis.patch.
 | `solanaPrivateKeyEnv` | `TOKENJET_X402_SOLANA_PRIVATE_KEY` | The same, for the Solana provider. |
 | `ledgerPath` | `~/.tokenjet-x402/payments.jsonl` | Where receipts are appended. |
 | `rpcUrl` | public Base RPC | Base RPC, for the Permit2 allowance check when signing and the balance on the payments page. |
-| `solanaRpcUrl` | public Solana RPC | Solana RPC, for signing (recent blockhash) and the balance. |
+| `solanaRpcUrl` | public Solana RPC | Solana RPC for mint metadata, balance, and a recent blockhash if the quote omits one. |
 | `solanaNetwork`, `solanaAsset`, `solanaExplorer` | Solana mainnet, USDC, Solscan | For testing against another Solana network. |
 
 ## Troubleshooting
 
-Each of these stops the agent at once, without retrying and without paying.
+Check the local payments page for details. The plugin retries a failed Solana network read once during payment preparation. It never resubmits a signed request for the same call.
 
 | What dsh shows | Cause and fix |
 |---|---|
 | `MISSING_CREDENTIAL … no credential for provider route "tokenjet-x402"` | No wallet key yet. Enter it as the provider's API key on the Models page, or export the variable on the command line. |
 | `AUTH: 401 No payer wallet key …` | The key is neither a Base private key nor a Solana secret key. Correct it on the Models page. |
-| `QUOTA: 402 … x402 payment refused (insufficient_funds) … holds 0.000000 USDC …; this call needs up to … USDC` | The wallet holds less than the call's maximum. Send it USDC on that chain. On Solana the reason reads `transaction_simulation_failed`; the message still shows the balance and what the call needs. |
+| `x402_network_error` | No payment was submitted. Check access to the gateway and your RPC. |
+| `x402_blockhash_not_found` | Solana verification rejected the blockhash. Request a new quote. |
+| `x402_payment_unknown` | The payment may have settled. Check wallet activity before trying again. |
+| `x402_payment_refused` | Read the verification reason. A simulation failure alone does not establish insufficient funds. |
+| `x402_insufficient_funds` | Check the USDC balance on the selected chain against the quoted amount. |
 | `QUOTA: 402 … quote of … USDC for this call is above maxPerRequestUsdc` | The context has grown too large for one payment. Start a new session, or raise `maxPerRequestUsdc`. Desktop only says "Request quota exhausted"; the reason is in the session's trajectory. |
 | `QUOTA: 402 … x402 budget exhausted` | `budgetUsdc` is reached. Restart dsh, or raise it. |
 | `[x402] port 4402 is taken …` at start | Another dsh with this plugin is running. This process's calls then go through its proxy and count against its budget, though still paid from this process's key. Stop the other one, or set another `port`. |
