@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The providers offer every text model TokenJet sells over x402, not only DeepSeek: the plugin reads TokenJet's list on each start and adds new models to both providers. Models already on the Models page, and ones you removed, are left as they are.
+- Each model's context window and output cap are sized from its price, so that a full request stays within `maxPerRequestUsdc`. DeepSeek models keep 256K and 32,768 as before.
+
 ## 0.1.2
 
 - `budgetUsdc` is a hard cap: each call reserves its quoted maximum before it is signed, so calls running at the same time cannot together exceed the budget. A payment whose outcome is unknown stays counted.

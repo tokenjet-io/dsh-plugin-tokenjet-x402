@@ -2,7 +2,7 @@
 
 A [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh`) plugin that pays for every model call with USDC, on Base or Solana, over [x402](https://www.x402.org/). There is no account and no API key: your agent works as usual, and each model request is a separate onchain payment to [TokenJet](https://tokenjet.io) for what it used.
 
-- Models: DeepSeek V4.1 Flash and DeepSeek V4 Pro.
+- Models: every text model TokenJet sells over x402 (DeepSeek, Claude, GPT, GLM, Kimi and more), read from TokenJet each time dsh starts, so new ones show up without a plugin update.
 - Price: TokenJet's per-token price, at least 0.001 USDC per call. A short agent step usually costs the minimum.
 - Your wallet key stays on your computer. The plugin signs with it locally and never sends it anywhere.
 - Spending is capped: 1 USDC per dsh process and 0.5 USDC per call by default.
@@ -37,8 +37,10 @@ On its first start, the plugin adds two model providers next to your others, exa
 
 | Provider | Models | API key |
 |---|---|---|
-| TokenJet x402 | DeepSeek V4.1 Flash · x402, DeepSeek V4 Pro · x402 | A Base wallet's private key: `0x` and 64 hex digits |
-| TokenJet x402 · Solana | DeepSeek V4.1 Flash · x402 Solana, DeepSeek V4 Pro · x402 Solana | A Solana wallet's secret key in base58, as Phantom exports it |
+| TokenJet x402 | Every model in TokenJet's x402 list, named "… · x402" | A Base wallet's private key: `0x` and 64 hex digits |
+| TokenJet x402 · Solana | The same models, named "… · x402 Solana" | A Solana wallet's secret key in base58, as Phantom exports it |
+
+The list comes from `https://api.tokenjet.io/x402/v1/models` on each start. When TokenJet adds a model, the next start adds it to both providers; models already there, and any you edited or removed on the Models page, stay as you left them. If the list cannot be read, a first start offers DeepSeek V4.1 Flash and V4 Pro, and the rest arrive on a later start.
 
 Enter the key as that provider's API key on the **Models** page; dsh stores it like any other key. On the command line you can export it instead, as `TOKENJET_X402_PRIVATE_KEY` (Base) or `TOKENJET_X402_SOLANA_PRIVATE_KEY` (Solana). Set up one provider or both.
 
@@ -70,7 +72,9 @@ A run takes about seven paid calls and 0.007 USDC on Base.
 
 **Solana** (scheme `exact`): a signed Solana transaction expires within about a minute, too soon to wait for the answer, so TokenJet settles the call's maximum *before* the model runs. What the call did not use stays with TokenJet as credit for your wallet, and the plugin names your wallet on each later call so the quote is the maximum less that credit. In practice the first call pays a few cents and later calls pay about 0.001 USDC each until the credit runs out. If a call fails after payment, the whole amount becomes credit. Credit does not expire, but cannot be withdrawn. In the log line and on the payments page, the amount is what left the wallet; `used` is what the call cost and `credit` is the wallet's TokenJet balance after it.
 
-The maximum depends on the request's size and the model's output cap, priced as if no input were cached. A long context therefore costs more to authorize than it is charged. The plugin's models set a 256K-token context window and a 32,768-token output cap, which keep a Flash quote under 0.1 USDC and a Pro quote around 0.3 USDC.
+The maximum depends on the request's size and the model's output cap, priced as if no input were cached. A long context therefore costs more to authorize than it is charged. The plugin sizes each model from its price so that a full context and a full answer stay within `maxPerRequestUsdc`: at most a 256K-token context window and a 32,768-token output cap, and less for expensive models. At the default 0.5 USDC, DeepSeek keeps the full 256K and 32,768 (a Flash quote stays under 0.1 USDC), while Claude Fable gets about 126K of context and 20K of output. Raising `maxPerRequestUsdc` gives models added after that more room; a model already on the Models page keeps its sizes.
+
+On Solana each call prepays its maximum, so an expensive model leaves more unused credit at TokenJet after the first call. That credit pays for later calls from the same wallet but cannot be withdrawn.
 
 Full protocol details: [x402 at TokenJet](https://tokenjet.io/docs/x402/).
 
@@ -88,7 +92,7 @@ Set these on the plugin entry (`tokenjet-x402`) in your profile's `cordis.patch.
 | Field | Default | Meaning |
 |---|---|---|
 | `budgetUsdc` | `1` | Total USDC this dsh process may spend, across its sessions and both chains. Each call reserves its quoted maximum before it is signed, so a call that may cost more than what is left is refused, and the agent stops without paying. |
-| `maxPerRequestUsdc` | `0.5` | The most one payment may be signed for, whatever TokenJet quotes. |
+| `maxPerRequestUsdc` | `0.5` | The most one payment may be signed for, whatever TokenJet quotes. Models added to a provider are sized to it. |
 | `allowedPayTo` | TokenJet's addresses | Addresses a payment may go to. A quote naming any other recipient is refused unsigned. Set this only if you point `upstream` at another x402 server you trust. |
 | `port` | `4402` | Local proxy port. A provider added on a later start uses it; an existing one keeps its base URL, so change that on the Models page too. |
 | `upstream` | `https://api.tokenjet.io` | TokenJet origin. |
@@ -117,7 +121,8 @@ Check the local payments page for details. The plugin retries a failed Solana ne
 | `QUOTA: 402 … quote of … USDC for this call is above maxPerRequestUsdc` | The context has grown too large for one payment. Start a new session, or raise `maxPerRequestUsdc`. Desktop only says "Request quota exhausted"; the reason is in the session's trajectory. |
 | `QUOTA: 402 … x402 budget exhausted` | `budgetUsdc` is reached. Restart dsh, or raise it. |
 | `[x402] port 4402 is taken …` at start | Another dsh with this plugin is running. This process's calls then go through its proxy and count against its budget, though still paid from this process's key. Stop the other one, or set another `port`. |
-| `[x402] no editable llm-pi-ai entry …` at start | The profile's model settings could not be written. Add an "OpenAI completions" provider by hand on the Models page: base URL `http://127.0.0.1:4402/v1`, models `deepseek-v4.1-flash` and `deepseek-v4-pro`, API key your wallet key. |
+| `[x402] no editable llm-pi-ai entry …` at start | The profile's model settings could not be written. Add an "OpenAI completions" provider by hand on the Models page: base URL `http://127.0.0.1:4402/v1`, models such as `deepseek-v4.1-flash` (the full list is at <http://127.0.0.1:4402/v1/models>), API key your wallet key. |
+| `[x402] could not read TokenJet's x402 model list …` at start | TokenJet was unreachable. The providers keep the models they have; new ones are added on the next start that reads the list. |
 
 ## Security
 
