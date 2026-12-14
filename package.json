@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-tokenjet-x402",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DeepSeek Harness plugin: pay for every model call with USDC on Base or Solana over x402, through TokenJet. No account, no API key.",
   "keywords": ["dsh", "dsh-plugin", "deepseek", "deepseek-harness", "x402", "usdc", "base", "solana", "agent", "tokenjet"],
   "homepage": "https://github.com/tokenjet-io/dsh-plugin-tokenjet-x402#readme",
