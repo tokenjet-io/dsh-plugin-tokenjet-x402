@@ -158,12 +158,21 @@ document.getElementById(`lang-${lang}`).setAttribute("aria-current", "true");
 
 const MODELS = { "deepseek-v4.1-flash": "DeepSeek V4.1 Flash", "deepseek-v4-pro": "DeepSeek V4 Pro" };
 const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+// safe-link: the transaction link comes from the proxy's event feed. Only an https explorer URL is
+// linked; anything else shows the hash as plain text.
+const txHref = (explorer, tx) => {
+  try {
+    const u = new URL(String(explorer ?? "") + encodeURIComponent(String(tx ?? "")));
+    return u.protocol === "https:" ? u.href : null;
+  } catch { return null; }
+};
+// end safe-link
 // 0.001 rather than 0.001000, but keep at least three decimals so amounts line up.
 const usd = (n) => { let s = Number(n).toFixed(6); while (s.endsWith("0") && s.split(".")[1].length > 3) s = s.slice(0, -1); return s; };
 const int = (n) => Number(n).toLocaleString("en-US");
 const clock = (iso) => new Date(iso).toLocaleTimeString(lang === "en" ? "en-GB" : "zh-CN", { hour12: false });
-const short = (h) => `${h.slice(0, 8)}…${h.slice(-6)}`;
+const short = (h) => { h = String(h ?? ""); return `${h.slice(0, 8)}…${h.slice(-6)}`; };
 
 // The page shows what happened since it was last cleared; the budget counts everything.
 let shownFrom = { id: 0, calls: 0, spentUsdc: 0 };
@@ -178,7 +187,7 @@ function showWallets() {
   $("nets").innerHTML = nets.map((n) => `<span class="net ${chainClass(n)}">${esc(n)}</span>`).join("");
   const ws = [...wallets.entries()];
   $("walletLine").innerHTML = ws.length
-    ? ` · ${T.wallet}` + ws.map(([a, w]) => (ws.length > 1 ? `${esc(w.network)} ` : "") + `<span class="wallet">${short(a)}</span>`).join(" · ")
+    ? ` · ${T.wallet}` + ws.map(([a, w]) => (ws.length > 1 ? `${esc(w.network)} ` : "") + `<span class="wallet">${esc(short(a))}</span>`).join(" · ")
     : "";
   const known = ws.filter(([, w]) => w.usdc != null);
   const el = $("balance");
@@ -241,11 +250,23 @@ function render(c) {
   c.el.innerHTML =
     `<div class="row1"><span class="num">#${c.id - shownFrom.id}</span><span class="status">${icon}${label}</span>` +
     (c.network ? `<span class="chain ${chainClass(c.network)}">${esc(c.network)}</span>` : "") +
-    `<span class="time">${c.time ? clock(c.time) : ""}</span></div>` +
+    `<span class="time">${c.time ? esc(clock(c.time)) : ""}</span></div>` +
     `<div class="row2"><span class="amount">${amount}</span><span class="unit">USDC</span>${cap ? `<span class="cap">${cap}</span>` : ""}</div>` +
     `<div class="meta">${meta}</div>` +
-    (c.message ? `<div class="msg">${esc(c.message)}</div>` : "") +
-    (c.tx ? `<a class="tx" href="${c.explorer ?? explorer}${c.tx}" target="_blank" rel="noopener">${T.tx} <code>${short(c.tx)}</code> ↗</a>` : "");
+    (c.message ? `<div class="msg">${esc(c.message)}</div>` : "");
+  if (c.tx) c.el.append(txLink(c.explorer ?? explorer, c.tx));
+}
+
+// Built from DOM nodes, so nothing in the hash or the explorer URL is parsed as HTML.
+function txLink(base, tx) {
+  const href = txHref(base, tx);
+  const el = document.createElement(href ? "a" : "span");
+  el.className = "tx";
+  if (href) { el.href = href; el.target = "_blank"; el.rel = "noopener noreferrer"; }
+  const code = document.createElement("code");
+  code.textContent = short(tx);
+  el.append(`${T.tx} `, code, href ? " ↗" : "");
+  return el;
 }
 
 // A call that began before the page was cleared gets no card; its payment still counts toward the budget.
