@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { getBase58Decoder } from "@solana/kit";
-import { createPaymentProxy } from "../proxy.js";
+import { createPaymentProxy, TOKENJET_PAY_TO } from "../proxy.js";
 
 const evmKey = generatePrivateKey();
 const evmAddress = privateKeyToAccount(evmKey).address;
@@ -35,7 +35,7 @@ before(async () => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     seen.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() });
-    const r = reply(req);
+    const r = await reply(req);
     res.writeHead(r.status, r.headers ?? { "content-type": "application/json" });
     if (Array.isArray(r.body)) for (const part of r.body) res.write(part);
     else res.write(typeof r.body === "string" ? r.body : JSON.stringify(r.body));
@@ -144,19 +144,22 @@ test("passes a Base call through and records its receipt", async () => {
   await p.close();
 });
 
-test("writes the ledger privately", async () => {
+test("writes the ledger privately", async (t) => {
   const ledgerPath = join(dir, "private", "payments.jsonl");
   const p = await startProxy({ ledgerPath });
+  t.after(p.close);
   const receipt = { success: true, amount: "1000", transaction: "0xdef", payer: evmAddress };
   reply = () => ({ status: 200, headers: { "content-type": "application/json", "payment-response": b64(receipt) }, body: { usage } });
   await call(p.port, { key: evmKey, body: chat });
-  const line = JSON.parse((await readFile(ledgerPath, "utf8")).trim());
+  // The proxy answers first and appends to the ledger after.
+  let text = "";
+  for (let i = 0; i < 100 && !text; i++) text = await readFile(ledgerPath, "utf8").catch(() => new Promise((ok) => setTimeout(() => ok(""), 10)));
+  const line = JSON.parse(text.trim());
   assert.equal(line.tx, "0xdef");
   assert.equal(line.prompt_tokens, 12);
   assert.equal(line.cached_tokens, 8);
   assert.equal((await stat(ledgerPath)).mode & 0o777, 0o600);
   assert.equal((await stat(join(dir, "private"))).mode & 0o777, 0o700);
-  await p.close();
 });
 
 test("streams a Solana call through unchanged, names the payer and reads the receipt comment", async () => {
@@ -312,7 +315,7 @@ for (const mode of ["blockhash", "offline", "lost reply", "pending"]) {
     t.after(async () => { rpc.close(); rpc.closeAllConnections(); await p.close(); });
     const quote = { x402Version: 2, error: "payment required", resource: { url: upstreamUrl + "/x402/v1/chat/completions" },
       accepts: [{ scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", amount: "1000",
-        asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", payTo: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
+        asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", payTo: TOKENJET_PAY_TO[1],
         maxTimeoutSeconds: 60, extra: { feePayer: "CKPKJWNdJEqa81x7CkZ14BVPiY6y16Sxs7owznqtWYp5",
           recentBlockhash: solanaAddress, lastValidBlockHeight: "1234" } }] };
     let signed = 0;
@@ -344,4 +347,153 @@ test("an interrupted Solana stream keeps the prepayment receipt from the headers
   await call(p.port, { key: solanaKey, body: { ...chat, stream: true } });
   assert.equal(p.proxy.summary().spentUsdc, 0.001);
   assert.equal(p.proxy.summary().recent[0].tx, "https://solscan.io/tx/5header");
+});
+
+// A fake Solana RPC that answers the mint lookup, so the real SDK signs with a throwaway key.
+async function solanaRpc(t) {
+  const rpc = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const { id } = JSON.parse(raw);
+    const mint = Buffer.alloc(82);
+    mint[44] = 6;
+    mint[45] = 1;
+    res.end(JSON.stringify({ jsonrpc: "2.0", id, result: { context: { slot: 1 }, value: {
+      data: [mint.toString("base64"), "base64"], executable: false, lamports: 1, rentEpoch: 0, space: 82,
+      owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    } } }));
+  });
+  await new Promise((ok) => rpc.listen(0, "127.0.0.1", ok));
+  t.after(() => (rpc.close(), rpc.closeAllConnections()));
+  return `http://127.0.0.1:${rpc.address().port}`;
+}
+
+const solanaQuote = (amount, payTo = TOKENJET_PAY_TO[1]) => ({
+  x402Version: 2, error: "payment required", resource: { url: upstreamUrl + "/x402/v1/chat/completions" },
+  accepts: [{ scheme: "exact", network: "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp", amount: String(amount),
+    asset: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", payTo,
+    maxTimeoutSeconds: 60, extra: { feePayer: "CKPKJWNdJEqa81x7CkZ14BVPiY6y16Sxs7owznqtWYp5",
+      recentBlockhash: solanaAddress, lastValidBlockHeight: "1234" } }],
+});
+const quoted = (quote) => ({ status: 402, headers: { "payment-required": b64(quote) }, body: quote });
+
+test("concurrent calls cannot together sign for more than the budget", async (t) => {
+  const p = await startProxy({ budgetUsdc: 0.0015, solanaRpcUrl: await solanaRpc(t) });
+  t.after(p.close);
+  const quote = solanaQuote(1000);
+  let signed = 0, releasePaid;
+  const paidHeld = new Promise((ok) => (releasePaid = ok));
+  reply = async (req) => {
+    if (!req.headers["payment-signature"]) return quoted(quote);
+    signed++;
+    await paidHeld; // the first paid call is still in flight while the second one asks to pay
+    const receipt = { success: true, amount: "1000", transaction: "5conc", payer: solanaAddress };
+    return { status: 200, headers: { "content-type": "application/json", "payment-response": b64(receipt) }, body: { usage } };
+  };
+  const first = call(p.port, { key: solanaKey, body: chat });
+  while (signed === 0) await new Promise((ok) => setTimeout(ok, 10));
+  assert.equal(p.proxy.summary().inFlightUsdc, 0.001, "the first call's quote is reserved while it runs");
+  const second = await call(p.port, { key: solanaKey, body: chat });
+  assert.equal(second.status, 402, second.text);
+  const err = JSON.parse(second.text).error;
+  assert.equal(err.code, "insufficient_quota");
+  assert.match(err.message, /may cost up to 0\.001000 USDC, more than the 0\.000500 USDC left/);
+  releasePaid();
+  assert.equal((await first).status, 200);
+  assert.equal(signed, 1, "only one payment was signed");
+  const s = p.proxy.summary();
+  assert.equal(s.spentUsdc, 0.001);
+  assert.equal(s.inFlightUsdc, undefined, "the reservation is replaced by the receipt");
+  assert.equal(s.remainingUsdc, 0.0005);
+});
+
+test("a payment with an unknown outcome stays counted against the budget", async (t) => {
+  const p = await startProxy({ budgetUsdc: 0.0015, solanaRpcUrl: await solanaRpc(t) });
+  t.after(p.close);
+  const quote = solanaQuote(1000);
+  reply = (req) => {
+    if (!req.headers["payment-signature"]) return quoted(quote);
+    return { status: 402, headers: { "payment-required": b64(quote) }, body: { ...quote, error: "Settlement failed: settlement_pending" } };
+  };
+  const r = await call(p.port, { key: solanaKey, body: chat });
+  assert.equal(JSON.parse(r.text).error.code, "x402_payment_unknown");
+  let s = p.proxy.summary();
+  assert.equal(s.unconfirmedUsdc, 0.001);
+  assert.equal(s.remainingUsdc, 0.0005);
+  seen.length = 0;
+  const next = await call(p.port, { key: solanaKey, body: chat });
+  assert.equal(next.status, 402);
+  assert.match(JSON.parse(next.text).error.message, /more than the 0\.000500 USDC left/);
+  assert.ok(seen.every((x) => !x.headers["payment-signature"]), "the next call was not signed");
+});
+
+test("a definite payment failure releases its reservation", async (t) => {
+  const p = await startProxy({ budgetUsdc: 0.001, solanaRpcUrl: await solanaRpc(t) });
+  t.after(p.close);
+  const quote = solanaQuote(1000);
+  let attempt = 0;
+  reply = (req) => {
+    if (!req.headers["payment-signature"]) return quoted(quote);
+    if (++attempt === 1)
+      return { status: 402, headers: { "payment-required": b64(quote) }, body: { ...quote, error: "Payment invalid: solana_blockhash_not_found" } };
+    const receipt = { success: true, amount: "1000", transaction: "5again", payer: solanaAddress };
+    return { status: 200, headers: { "content-type": "application/json", "payment-response": b64(receipt) }, body: { usage } };
+  };
+  const r = await call(p.port, { key: solanaKey, body: chat });
+  assert.equal(JSON.parse(r.text).error.code, "x402_blockhash_not_found");
+  assert.equal(p.proxy.summary().remainingUsdc, 0.001, "nothing left the wallet, so the whole budget is back");
+  assert.equal((await call(p.port, { key: solanaKey, body: chat })).status, 200, "the retry may spend it");
+  assert.equal(p.proxy.summary().remainingUsdc, 0);
+});
+
+test("refuses to pay a recipient outside allowedPayTo", async (t) => {
+  for (const [key, quote] of [
+    [solanaKey, solanaQuote(1000, "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU")],
+    [evmKey, { x402Version: 2, error: "payment required", resource: { url: `${upstreamUrl}/x402/v1/chat/completions` }, accepts: [{
+      scheme: "upto", network: "eip155:8453", amount: "1000", asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+      payTo: "0x000000000000000000000000000000000000dEaD", maxTimeoutSeconds: 300,
+      extra: { name: "USD Coin", version: "2", facilitatorAddress: "0x000000000000000000000000000000000000bEEF" } }] }],
+  ]) {
+    const p = await startProxy({ solanaRpcUrl: await solanaRpc(t) });
+    reply = () => quoted(quote);
+    seen.length = 0;
+    const r = await call(p.port, { key, body: chat });
+    assert.equal(r.status, 422, r.text);
+    const err = JSON.parse(r.text).error;
+    assert.equal(err.code, "x402_payee_not_allowed");
+    assert.ok(err.message.includes(quote.accepts[0].payTo));
+    assert.ok(seen.every((x) => !x.headers["payment-signature"]), "nothing was signed or sent");
+    assert.equal(p.proxy.summary().remainingUsdc, 1);
+    await p.close();
+  }
+});
+
+test("allowedPayTo: Solana addresses match exactly, Base addresses without case", async (t) => {
+  const rpcUrl = await solanaRpc(t);
+  const other = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+  const receipt = { success: true, amount: "1000", transaction: "5ok", payer: solanaAddress };
+  const paid = (quote) => (req) => req.headers["payment-signature"]
+    ? { status: 200, headers: { "content-type": "application/json", "payment-response": b64(receipt) }, body: { usage } }
+    : quoted(quote);
+
+  let p = await startProxy({ allowedPayTo: [other.toUpperCase()], solanaRpcUrl: rpcUrl });
+  reply = paid(solanaQuote(1000, other));
+  assert.equal(JSON.parse((await call(p.port, { key: solanaKey, body: chat })).text).error.code, "x402_payee_not_allowed");
+  await p.close();
+
+  p = await startProxy({ allowedPayTo: [other], solanaRpcUrl: rpcUrl });
+  assert.equal((await call(p.port, { key: solanaKey, body: chat })).status, 200, "an added recipient is paid");
+  await p.close();
+
+  // TokenJet's Base address quoted in checksum case passes the recipient check (signing then needs
+  // the Base RPC, which this test does not have).
+  p = await startProxy();
+  reply = () => quoted({ x402Version: 2, error: "payment required", resource: { url: `${upstreamUrl}/x402/v1/chat/completions` }, accepts: [{
+    scheme: "upto", network: "eip155:8453", amount: "1000", asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+    payTo: "0x50Bd604C433c394E5e95F267Df8c4cA7fE760420", maxTimeoutSeconds: 300,
+    extra: { name: "USD Coin", version: "2", facilitatorAddress: "0x000000000000000000000000000000000000bEEF" } }] });
+  const r = await call(p.port, { key: evmKey, body: chat });
+  assert.notEqual(JSON.parse(r.text).error.code, "x402_payee_not_allowed", r.text);
+  assert.equal(p.proxy.summary().remainingUsdc, 1, "the failed signing released its reservation");
+  await p.close();
 });

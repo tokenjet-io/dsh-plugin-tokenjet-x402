@@ -1,19 +1,47 @@
 {
   "name": "dsh-plugin-tokenjet-x402",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "DeepSeek Harness plugin: pay for every model call with USDC on Base or Solana over x402, through TokenJet. No account, no API key.",
-  "keywords": ["dsh", "dsh-plugin", "deepseek", "deepseek-harness", "x402", "usdc", "base", "solana", "agent", "tokenjet"],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek",
+    "deepseek-harness",
+    "x402",
+    "usdc",
+    "base",
+    "solana",
+    "agent",
+    "tokenjet"
+  ],
   "homepage": "https://github.com/tokenjet-io/dsh-plugin-tokenjet-x402#readme",
   "bugs": "https://github.com/tokenjet-io/dsh-plugin-tokenjet-x402/issues",
-  "repository": { "type": "git", "url": "git+https://github.com/tokenjet-io/dsh-plugin-tokenjet-x402.git" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tokenjet-io/dsh-plugin-tokenjet-x402.git"
+  },
   "license": "MIT",
   "author": "TokenJet (https://tokenjet.io)",
   "type": "module",
   "main": "index.js",
-  "files": ["index.js", "proxy.js", "dashboard.html", "cordis.patch.yml"],
-  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
-  "engines": { "node": ">=24.9", "dsh": ">=0.2.2-rc.5 <0.3.0" },
-  "scripts": { "test": "node --test test/*.test.js" },
+  "files": [
+    "index.js",
+    "proxy.js",
+    "dashboard.html",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=24.9",
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "dependencies": {
     "@solana/kit": "^8.6.0",
     "@x402/evm": "^2.34.0",
@@ -24,5 +52,7 @@
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": ">=0.2.2-rc.5 <0.3.0"
   },
-  "publishConfig": { "access": "public" }
+  "publishConfig": {
+    "access": "public"
+  }
 }

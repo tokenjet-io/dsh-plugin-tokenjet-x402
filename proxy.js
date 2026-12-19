@@ -10,7 +10,7 @@ import { createServer } from "node:http";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { wrapFetchWithPaymentFromConfig, decodePaymentResponseHeader } from "@x402/fetch";
+import { wrapFetchWithPayment, x402Client, decodePaymentResponseHeader } from "@x402/fetch";
 import { toClientEvmSigner } from "@x402/evm";
 import { UptoEvmScheme } from "@x402/evm/upto/client";
 import { ExactSvmScheme } from "@x402/svm/exact/client";
@@ -28,6 +28,14 @@ const SOLANA = {
   rpcUrl: "https://api.mainnet-beta.solana.com",
   explorer: "https://solscan.io/tx/",
 };
+// TokenJet's own receiving addresses. A quote that asks to pay anyone else is refused.
+export const TOKENJET_PAY_TO = [
+  "0x50bd604c433c394e5e95f267df8c4ca7fe760420", // Base
+  "yuru1ARL4bcmSFpufUCdCrF4joamZRui9CawdgE4ZCW", // Solana
+];
+// EVM addresses compare without case; Solana addresses are case-sensitive base58.
+const sameAddress = (a, b) => (/^0x/i.test(a) ? String(a).toLowerCase() === String(b).toLowerCase() : a === b);
+const toAtomic = (n) => Math.round(Number(n) * 1e6);
 const isEvmKey = (k) => /^0x[0-9a-fA-F]{64}$/.test(k);
 const isSolanaKey = (k) => /^[1-9A-HJ-NP-Za-km-z]{86,90}$/.test(k);
 const usdc = (atomic) => Number(formatUnits(BigInt(atomic ?? 0), 6));
@@ -100,6 +108,50 @@ export function createPaymentProxy(opts) {
       return r;
     });
   };
+  // Budget accounting in atomic USDC (6 decimals). A payment is reserved at its quoted amount
+  // before it is signed, so concurrent calls cannot together sign for more than the budget.
+  // Settled calls count what the receipt says; a payment whose outcome is unknown stays counted
+  // at its reserved amount; only a definite failure releases the reservation.
+  const budgetAtomic = toAtomic(opts.budgetUsdc);
+  /** @type {Map<number, number>} call id -> reserved atomic amount, for calls in flight */
+  const reserved = new Map();
+  /** @type {Map<number, number>} call id -> atomic amount kept counted because the outcome is unknown */
+  const unconfirmed = new Map();
+  const sum = (m) => [...m.values()].reduce((s, a) => s + a, 0);
+  const committed = () => toAtomic(spent()) + sum(reserved) + sum(unconfirmed);
+  const allowedPayTo = opts.allowedPayTo ?? TOKENJET_PAY_TO;
+  // Drops any quote whose recipient is not allowed. With none left, the SDK refuses to sign.
+  const payToPolicy = (_version, reqs) => {
+    const ok = reqs.filter((r) => allowedPayTo.some((a) => sameAddress(a, r.payTo)));
+    const call = current.getStore();
+    if (call && !ok.length) call.refusedPayTo = reqs.map((r) => r.payTo).join(", ");
+    return ok;
+  };
+  // Runs after a quote is chosen and before it is signed. No await between the check and the
+  // reservation, so two calls cannot both pass on the same remaining budget.
+  const reserve = async ({ selectedRequirements: r }) => {
+    const call = current.getStore();
+    if (!call) return { abort: true, reason: "payment outside a proxied call" };
+    if (reserved.has(call.id)) return { abort: true, reason: "Duplicate payment submission blocked" };
+    const amount = Number(r.amount ?? r.maxAmountRequired ?? NaN);
+    if (!Number.isSafeInteger(amount) || amount < 0) return { abort: true, reason: "quote without a valid amount" };
+    if (committed() + amount > budgetAtomic) {
+      call.overBudget = amount;
+      return { abort: true, reason: "x402 budget" };
+    }
+    reserved.set(call.id, amount);
+  };
+  const payClient = (schemes, controls) =>
+    wrapFetchWithPayment(watchQuote, x402Client.fromConfig({ schemes, spendControls: controls, policies: [payToPolicy] }).onBeforePaymentCreation(reserve));
+  // A definite failure: nothing left the wallet for this call.
+  const release = (call) => reserved.delete(call.id);
+  // The outcome is not known: keep the reserved amount counted against the budget.
+  const hold = (call) => {
+    const amount = reserved.get(call.id);
+    if (amount == null) return;
+    reserved.delete(call.id);
+    unconfirmed.set(call.id, amount);
+  };
   /** @type {Map<string, { account: { address: string }, solana: boolean, network: string, chainName: string, explorer: string, pay: typeof fetch }>} */
   const wallets = new Map();
   let lastWallet = null;
@@ -115,14 +167,13 @@ export function createPaymentProxy(opts) {
         network: sol.network,
         chainName: "Solana",
         explorer: sol.explorer,
-        pay: wrapFetchWithPaymentFromConfig(watchQuote, {
-          schemes: [{ network: sol.network, client: new SolanaPayment(signer, { rpcUrl: sol.rpcUrl }) }],
+        pay: payClient(
+          [{ network: sol.network, client: new SolanaPayment(signer, { rpcUrl: sol.rpcUrl }) }],
           // The SDK pays only in assets it knows (USDC); a configured test token is allowed under the same cap.
-          spendControls:
-            sol.usdc === SOLANA.usdc
-              ? spendControls
-              : { ...spendControls, allowedAssets: [{ network: sol.network, asset: sol.usdc, maxAmountPerPayment: String(Math.round(opts.maxPerRequestUsdc * 1e6)) }] },
-        }),
+          sol.usdc === SOLANA.usdc
+            ? spendControls
+            : { ...spendControls, allowedAssets: [{ network: sol.network, asset: sol.usdc, maxAmountPerPayment: String(Math.round(opts.maxPerRequestUsdc * 1e6)) }] },
+        ),
       };
       wallets.set(key, w);
     } else if (!w) {
@@ -133,10 +184,7 @@ export function createPaymentProxy(opts) {
         network: NETWORK,
         chainName: "Base",
         explorer: EXPLORER,
-        pay: wrapFetchWithPaymentFromConfig(watchQuote, {
-          schemes: [{ network: NETWORK, client: new UptoEvmScheme(toClientEvmSigner(account, chain)) }],
-          spendControls,
-        }),
+        pay: payClient([{ network: NETWORK, client: new UptoEvmScheme(toClientEvmSigner(account, chain)) }], spendControls),
       };
       wallets.set(key, w);
     }
@@ -164,7 +212,10 @@ export function createPaymentProxy(opts) {
   const reportBalance = (address) =>
     balanceOf(address).then((b) => emit("balance", { wallet: address, usdc: b }), () => {});
 
-  async function record(entry) {
+  // A call that reached the upstream and got an answer. With a receipt, the receipt's amount
+  // replaces the reservation; without one, whether it settled is unknown, so the reservation stays.
+  async function record(entry, call) {
+    if (call) (entry.tx || entry.usdc > 0 ? release : hold)(call);
     payments.push(entry);
     const total = spent();
     emit(entry.usdc > 0 || entry.tx ? "settled" : "failed", {
@@ -219,8 +270,9 @@ export function createPaymentProxy(opts) {
       return fail(res, 400, "request body is not JSON", "invalid_request_error");
     }
     // pi-ai classifies `insufficient_quota` as a non-retryable QUOTA failure, so the agent stops.
-    if (spent() >= opts.budgetUsdc) {
-      const message = `x402 budget exhausted: spent ${spent().toFixed(6)} of ${opts.budgetUsdc} USDC`;
+    if (committed() >= budgetAtomic) {
+      const message = `x402 budget exhausted: spent ${spent().toFixed(6)} of ${opts.budgetUsdc} USDC` +
+        (sum(reserved) + sum(unconfirmed) ? `, ${usdc(sum(reserved) + sum(unconfirmed)).toFixed(6)} more in flight or unconfirmed` : "");
       emit("failed", { id: ++callSeq, time: new Date().toISOString(), model: body.model, message, ms: 0 });
       return fail(res, 402, message, "insufficient_quota");
     }
@@ -230,8 +282,19 @@ export function createPaymentProxy(opts) {
     emit("start", { id, time: new Date().toISOString(), model: body.model, bytes: raw.length, wallet: account.address, network: wallet.chainName });
     const failed = (message, uncertain = false) => emit("failed", { id, model: body.model, message, uncertain, ms: performance.now() - t0 });
     const call = { id, network: wallet.network, submitted: false };
+    try {
+      return await paidCall({ res, body, raw, wallet, id, t0, failed, call });
+    } finally {
+      // Any path that did not settle or release explicitly leaves the payment counted.
+      hold(call);
+    }
+  }
+
+  async function paidCall({ res, body, raw, wallet, id, t0, failed, call }) {
+    const { account, pay } = wallet;
     // Use a non-retryable response. A lost reply does not establish whether payment settled.
     const paymentError = (code, message, uncertain = false) => {
+      if (!uncertain) release(call);
       failed(message, uncertain);
       return fail(res, 422, message, code);
     };
@@ -247,6 +310,23 @@ export function createPaymentProxy(opts) {
       }));
     } catch (e) {
       if (call.submitted) return unknownPayment();
+      // Nothing was sent with a signature: whatever was reserved is free again.
+      release(call);
+      if (call.overBudget != null) {
+        const message =
+          `x402 budget: this call may cost up to ${usdc(call.overBudget).toFixed(6)} USDC, more than the ` +
+          `${usdc(Math.max(0, budgetAtomic - committed())).toFixed(6)} USDC left of ${opts.budgetUsdc} USDC; it was not signed, nothing was charged.`;
+        opts.log(message);
+        failed(message);
+        return fail(res, 402, message, "insufficient_quota");
+      }
+      if (call.refusedPayTo != null) {
+        const message =
+          `x402 quote asks to pay ${call.refusedPayTo}, which is not an allowed recipient; it was not signed, nothing was charged. ` +
+          `Check the upstream setting, or add the address to allowedPayTo if you trust it.`;
+        opts.log(message);
+        return paymentError("x402_payee_not_allowed", message);
+      }
       // The quote is above maxPerRequestUsdc: say how far, from an unpaid request for the same body.
       if (/maxAmountPerPayment/.test(e.message)) {
         let quote = "";
@@ -303,6 +383,7 @@ export function createPaymentProxy(opts) {
         `x402 payment refused (${reason}), nothing was charged. Wallet ${account.address} holds ${bal} USDC on ${wallet.chainName}` +
         (quote ? `; this call needs up to ${usdc(quote).toFixed(6)} USDC.` : ".");
       opts.log(message);
+      release(call);
       failed(message);
       return fail(res, 422, message, "x402_insufficient_funds");
     }
@@ -315,6 +396,7 @@ export function createPaymentProxy(opts) {
           return paymentError("x402_upstream_error", message);
         return unknownPayment();
       }
+      release(call);
       const text = await up.text();
       opts.log(`${body.model} HTTP ${up.status}: ${text.slice(0, 300)}`);
       failed(`HTTP ${up.status}: ${text.slice(0, 200)}`);
@@ -337,7 +419,7 @@ export function createPaymentProxy(opts) {
       } catch {}
       res.writeHead(up.status, { "content-type": "application/json" });
       res.end(text);
-      return record({ ...entry, ...receiptFields(receipt), ...usageFields(usage), ms: performance.now() - t0 });
+      return record({ ...entry, ...receiptFields(receipt), ...usageFields(usage), ms: performance.now() - t0 }, call);
     }
 
     // Stream through untouched; the receipt arrives as an SSE comment before `data: [DONE]`,
@@ -371,7 +453,7 @@ export function createPaymentProxy(opts) {
       opts.log(`${body.model} stream broke: ${e.message}`);
     }
     res.end();
-    await record({ ...entry, ...receiptFields(receipt), ...usageFields(usage), ms: performance.now() - t0 });
+    await record({ ...entry, ...receiptFields(receipt), ...usageFields(usage), ms: performance.now() - t0 }, call);
   }
 
   const hello = () => ({
@@ -432,7 +514,11 @@ export function createPaymentProxy(opts) {
       calls: payments.length,
       spentUsdc: Number(spent().toFixed(6)),
       budgetUsdc: opts.budgetUsdc,
-      remainingUsdc: Number(Math.max(0, opts.budgetUsdc - spent()).toFixed(6)),
+      // In flight: reserved for calls being paid. Unconfirmed: payments whose outcome is unknown,
+      // still counted against the budget. Check the wallet's activity for those.
+      ...(reserved.size ? { inFlightUsdc: usdc(sum(reserved)) } : {}),
+      ...(unconfirmed.size ? { unconfirmedUsdc: usdc(sum(unconfirmed)) } : {}),
+      remainingUsdc: usdc(Math.max(0, budgetAtomic - committed())),
       // Solana prepays each call's maximum: what the calls used, and what TokenJet holds as credit.
       ...(payments.some((p) => p.charged != null)
         ? {

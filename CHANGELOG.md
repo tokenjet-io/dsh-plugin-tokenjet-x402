@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2
+
+- `budgetUsdc` is a hard cap: each call reserves its quoted maximum before it is signed, so calls running at the same time cannot together exceed the budget. A payment whose outcome is unknown stays counted.
+- Pays only TokenJet's own receiving addresses. A quote naming another recipient is refused unsigned (`x402_payee_not_allowed`); the new `allowedPayTo` setting lists the accepted addresses.
+- The payments page builds transaction links safely and links only https explorers.
+
 ## 0.1.1
 
 - Distinguish network failures, rejected payments and stale Solana blockhashes from budget limits.
