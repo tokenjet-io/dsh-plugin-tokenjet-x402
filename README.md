@@ -87,8 +87,9 @@ Set these on the plugin entry (`tokenjet-x402`) in your profile's `cordis.patch.
 
 | Field | Default | Meaning |
 |---|---|---|
-| `budgetUsdc` | `1` | Total USDC this dsh process may spend, across its sessions and both chains. Once reached, calls fail and the agent stops without paying. |
+| `budgetUsdc` | `1` | Total USDC this dsh process may spend, across its sessions and both chains. Each call reserves its quoted maximum before it is signed, so a call that may cost more than what is left is refused, and the agent stops without paying. |
 | `maxPerRequestUsdc` | `0.5` | The most one payment may be signed for, whatever TokenJet quotes. |
+| `allowedPayTo` | TokenJet's addresses | Addresses a payment may go to. A quote naming any other recipient is refused unsigned. Set this only if you point `upstream` at another x402 server you trust. |
 | `port` | `4402` | Local proxy port. A provider added on a later start uses it; an existing one keeps its base URL, so change that on the Models page too. |
 | `upstream` | `https://api.tokenjet.io` | TokenJet origin. |
 | `privateKeyEnv` | `TOKENJET_X402_PRIVATE_KEY` | The Base provider's key name: the Models page stores the key under it, and the command line reads the variable of this name. |
@@ -110,6 +111,8 @@ Check the local payments page for details. The plugin retries a failed Solana ne
 | `x402_blockhash_not_found` | Solana verification rejected the blockhash. Request a new quote. |
 | `x402_payment_unknown` | The payment may have settled. Check wallet activity before trying again. |
 | `x402_payment_refused` | Read the verification reason. A simulation failure alone does not establish insufficient funds. |
+| `x402_payee_not_allowed` | The quote asked to pay an address outside `allowedPayTo`. Nothing was signed. Check the `upstream` setting. |
+| `QUOTA: 402 … x402 budget: this call may cost up to …` | The call's quoted maximum is more than what is left of `budgetUsdc`. Restart dsh, or raise it. |
 | `x402_insufficient_funds` | Check the USDC balance on the selected chain against the quoted amount. |
 | `QUOTA: 402 … quote of … USDC for this call is above maxPerRequestUsdc` | The context has grown too large for one payment. Start a new session, or raise `maxPerRequestUsdc`. Desktop only says "Request quota exhausted"; the reason is in the session's trajectory. |
 | `QUOTA: 402 … x402 budget exhausted` | `budgetUsdc` is reached. Restart dsh, or raise it. |
@@ -120,7 +123,8 @@ Check the local payments page for details. The plugin retries a failed Solana ne
 
 - The wallet key is the provider's API key, so dsh sends it only to the local proxy at `127.0.0.1:4402`. The proxy uses it to sign and never forwards it: requests to TokenJet carry only the signed payment (and, on Solana, the wallet's public address).
 - The proxy listens on loopback only and answers only requests addressed to `127.0.0.1` or `localhost`, so a web page cannot reach it through DNS rebinding. Without the key, a request to it is refused.
-- Payments are capped by `maxPerRequestUsdc` and `budgetUsdc` whatever the server quotes. Calls running at the same time are checked against the budget before they pay, so parallel calls can overshoot it by up to one call each.
+- Payments are capped by `maxPerRequestUsdc` and `budgetUsdc` whatever the server quotes. Each call reserves its quoted maximum against the budget before it is signed, so calls running at the same time cannot together exceed it. A payment whose outcome is unknown stays counted until dsh restarts.
+- The plugin pays only TokenJet's own receiving addresses (`allowedPayTo`). A quote that names another recipient is refused without signing.
 - Keep only what you are willing to spend in the agent's wallet.
 
 Report security issues privately to security@tokenjet.io.

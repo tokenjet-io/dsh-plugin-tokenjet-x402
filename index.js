@@ -17,6 +17,8 @@ const defaults = {
   rpcUrl: undefined,
   budgetUsdc: 1,
   maxPerRequestUsdc: 0.5,
+  // Recipients a quote may name; undefined means TokenJet's own addresses (proxy.js).
+  allowedPayTo: undefined,
   ledgerPath: join(homedir(), ".tokenjet-x402", "payments.jsonl"),
   // Solana wallets (base58 key); the defaults are mainnet USDC (proxy.js).
   solanaNetwork: undefined,
