@@ -25,6 +25,6 @@ jobs:
           npm pack --dry-run --json > pack.json
           node -e '
             const files = require("./pack.json")[0].files.map((f) => f.path).sort();
-            const want = ["LICENSE", "README.md", "cordis.patch.yml", "dashboard.html", "index.js", "package.json", "proxy.js"];
+            const want = ["LICENSE", "README.md", "cordis.patch.yml", "dashboard.html", "index.js", "models.js", "package.json", "proxy.js"];
             if (JSON.stringify(files) !== JSON.stringify(want)) { console.error("unexpected package contents:", files); process.exit(1); }
           '
