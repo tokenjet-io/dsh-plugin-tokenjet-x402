@@ -1,0 +1,62 @@
+name: Publish to npm
+
+# Pushing a version tag publishes that version. See "Releasing" in README.md.
+# npm's trusted publisher for this package names this file: renaming it breaks publishing.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  # The only job that can get an npm credential. It installs no dependencies, so none of their code runs here.
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC) and provenance
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Check the tag
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+      - name: Publish
+        run: |
+          name=$(node -p 'require("./package.json").name')
+          version=$(node -p 'require("./package.json").version')
+          # If this lookup fails for another reason, npm still refuses to publish an existing version.
+          if npm view "$name@$version" version 2>/dev/null | grep -qxF "$version"; then
+            echo "::notice::$name@$version is already on npm, nothing to publish"
+            exit 0
+          fi
+          # Prereleases such as 0.2.0-rc.1 must not become what `npm install` picks by default.
+          case "$version" in
+            *-*) tag=next ;;
+            *) tag=latest ;;
+          esac
+          npm publish --provenance --access public --tag "$tag"
