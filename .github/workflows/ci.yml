@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # publish.yml runs these checks before publishing
 
 permissions:
   contents: read
@@ -28,3 +29,8 @@ jobs:
             const want = ["LICENSE", "README.md", "cordis.patch.yml", "dashboard.html", "index.js", "models.js", "package.json", "proxy.js"];
             if (JSON.stringify(files) !== JSON.stringify(want)) { console.error("unexpected package contents:", files); process.exit(1); }
           '
+      # npm refuses even a dry run of a version it already has, so this uses a throwaway one.
+      - name: Dry-run the npm publish
+        run: |
+          npm version prerelease --preid ci --no-git-tag-version
+          npm publish --dry-run --tag ci

@@ -147,6 +147,22 @@ npm test
 
 The tests run the proxy against a fake TokenJet with throwaway keys; no network or funds are involved. To try local changes in dsh, add this folder by its path instead of the package name (`dsh plugin --profile <name> add "$PWD"`); dsh links it, so edits take effect when the plugin reloads.
 
+### Releasing
+
+Pushing a version tag publishes to npm; merging to `main` does not.
+
+1. In a pull request, run `npm version <version> --no-git-tag-version` and rename the "Unreleased" section of `CHANGELOG.md` to that version. Merge it.
+2. Tag the merged commit and push the tag:
+
+   ```bash
+   git switch main && git pull
+   git tag v<version> && git push origin v<version>
+   ```
+
+[`publish.yml`](.github/workflows/publish.yml) then runs the tests, checks that the tag matches `package.json` and is on `main`, and publishes with provenance. A version already on npm is skipped, so a failed run is safe to re-run. A prerelease such as `0.2.0-rc.1` goes to the `next` dist-tag instead of `latest`.
+
+There is no npm token: npm trusts this workflow through [trusted publishing](https://docs.npmjs.com/trusted-publishers), set up in the package's settings on npmjs.com for this repository and the file name `publish.yml`.
+
 ## License
 
 [MIT](LICENSE)
